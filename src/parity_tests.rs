@@ -964,6 +964,141 @@ fn hud_score_single_count_magic_moves_and_stationary_frozen_pipe_parity() {
     );
     assert_eq!(gate_sim.moves, 0);
 
+    // 1b. Synthetic Gate + 3 Magic pipes: 1 player rotation + 3 automatic magic rotations == 1 move.
+    let magic_no_count_def = LevelDef {
+        index: 0,
+        title: "MagicMoveCountTest".into(),
+        description: String::new(),
+        background_id: "NightHills".into(),
+        liquid_color: GameColor::Blue,
+        start_delay: 5.0,
+        liquid_speed: 30.0,
+        rotater_color: GameColor::White,
+        mover_color: GameColor::Yellow,
+        stationary_color: GameColor::Orange,
+        gate_color: GameColor::Violet,
+        freeze_color: GameColor::Yellow,
+        magic_color: GameColor::Green,
+        par_moves: 1,
+        par_pipes: 6,
+        par_time_ms: 5000,
+        cols: 7,
+        rows: 1,
+        tiles: vec![
+            TileDef {
+                x: 0,
+                y: 0,
+                shape: PieceShape::Spigot,
+                piece_type: PieceType::Source,
+                direction: 3,
+                is_moveable: false,
+                can_rotate: false,
+                is_gate: false,
+                is_freeze: false,
+                is_magic: false,
+                secondary_color: None,
+            },
+            TileDef {
+                x: 1,
+                y: 0,
+                shape: PieceShape::Straight,
+                piece_type: PieceType::Pipe,
+                direction: 0,
+                is_moveable: false,
+                can_rotate: true,
+                is_gate: false,
+                is_freeze: false,
+                is_magic: false,
+                secondary_color: None,
+            },
+            TileDef {
+                x: 2,
+                y: 0,
+                shape: PieceShape::Straight,
+                piece_type: PieceType::Pipe,
+                direction: 1,
+                is_moveable: false,
+                can_rotate: false,
+                is_gate: true,
+                is_freeze: false,
+                is_magic: false,
+                secondary_color: None,
+            },
+            TileDef {
+                x: 3,
+                y: 0,
+                shape: PieceShape::Straight,
+                piece_type: PieceType::Pipe,
+                direction: 0,
+                is_moveable: false,
+                can_rotate: false,
+                is_gate: false,
+                is_freeze: false,
+                is_magic: true,
+                secondary_color: None,
+            },
+            TileDef {
+                x: 4,
+                y: 0,
+                shape: PieceShape::Straight,
+                piece_type: PieceType::Pipe,
+                direction: 0,
+                is_moveable: false,
+                can_rotate: false,
+                is_gate: false,
+                is_freeze: false,
+                is_magic: true,
+                secondary_color: None,
+            },
+            TileDef {
+                x: 5,
+                y: 0,
+                shape: PieceShape::Straight,
+                piece_type: PieceType::Pipe,
+                direction: 0,
+                is_moveable: false,
+                can_rotate: false,
+                is_gate: false,
+                is_freeze: false,
+                is_magic: true,
+                secondary_color: None,
+            },
+            TileDef {
+                x: 6,
+                y: 0,
+                shape: PieceShape::Drain,
+                piece_type: PieceType::Drain,
+                direction: 1,
+                is_moveable: false,
+                can_rotate: false,
+                is_gate: false,
+                is_freeze: false,
+                is_magic: false,
+                secondary_color: None,
+            },
+        ],
+        tutorials: Vec::new(),
+    };
+    let mut magic_sim = LevelSim::new(magic_no_count_def, Difficulty::Medium);
+    let _ = magic_sim.start_level();
+    let _ = magic_sim.click_tile(1, 0);
+    for _ in 0..35 {
+        magic_sim.update(1.0 / 60.0);
+    }
+    assert_eq!(magic_sim.moves, 1);
+    let _ = magic_sim.fast_forward();
+    for _ in 0..600 {
+        magic_sim.update(1.0 / 60.0);
+        if magic_sim.finished {
+            break;
+        }
+    }
+    assert_eq!(magic_sim.won, Some(true));
+    assert_eq!(
+        magic_sim.moves, 1,
+        "Automatic magic rotations must not increment the player's move counter"
+    );
+
     // 2. Synthetic FrozenPipe with is_freeze=false still slows normal flow 8x.
     let make_frozen_type_def = |ptype: PieceType| LevelDef {
         index: 0,
@@ -1062,7 +1197,7 @@ fn hud_score_single_count_magic_moves_and_stationary_frozen_pipe_parity() {
     };
     let bundle = AssetBundle::load_from_path(path).expect("real assets should load");
 
-    // 3. Campaign Level 36: 0 player moves + 2 gate-triggered Magic rotations == 2 moves.
+    // 3. Campaign Level 36: 0 player moves + 2 gate-triggered Magic rotations == 0 moves.
     let mut l36 = LevelSim::new(bundle.campaign_levels[35].clone(), Difficulty::Hard);
     let _ = l36.start_level();
     let _ = l36.skip_tutorials();
@@ -1075,8 +1210,8 @@ fn hud_score_single_count_magic_moves_and_stationary_frozen_pipe_parity() {
     }
     assert_eq!(l36.won, Some(true));
     assert_eq!(
-        l36.moves, 2,
-        "Level 36 should count 2 magic rotations toward moves"
+        l36.moves, 0,
+        "Level 36 automatic magic rotations must not count toward moves"
     );
 
     // 4. Campaign Level 26 stationary FrozenPipes are Orange (while moveable ones are Yellow).

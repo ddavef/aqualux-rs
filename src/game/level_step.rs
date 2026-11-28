@@ -110,11 +110,10 @@ impl LevelSim {
         }
     }
 
-    pub(crate) fn on_magic_rotations_complete(&mut self, count: u32, events: &mut Vec<SimEvent>) {
+    pub(crate) fn on_magic_rotations_complete(&mut self, events: &mut Vec<SimEvent>) {
         if self.finished {
             return;
         }
-        self.moves += count;
         self.recompute_path(true, events);
     }
 

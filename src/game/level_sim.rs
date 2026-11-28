@@ -325,7 +325,7 @@ impl LevelSim {
             self.on_swap_complete(&mut events);
         }
         if magic_rotations_done > 0 {
-            self.on_magic_rotations_complete(magic_rotations_done as u32, &mut events);
+            self.on_magic_rotations_complete(&mut events);
         }
         self.advance_slimes(dt);
 
