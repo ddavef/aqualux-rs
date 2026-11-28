@@ -3,7 +3,7 @@
 
 use crate::audio::music_for_background;
 use crate::game::generator::{
-    generate_custom_level_with_elements, generate_custom_level_with_max_size,
+    generate_custom_level_with_elements_and_size_range, generate_custom_level_with_size_range,
 };
 use crate::game::{AwardKind, Difficulty, LevelDef, LevelSim, MatchSim, SimEvent};
 use crate::render::{BoardLayout, LeakEmitter, ScoreBlurbFx};
@@ -101,7 +101,9 @@ impl GameApp {
     ) {
         let (play_diff, mut def, description) = if config.custom {
             let play_diff = config.play_difficulty_for_custom();
-            let def = generate_custom_level_with_elements(
+            let def = generate_custom_level_with_elements_and_size_range(
+                config.min_cols,
+                config.min_rows,
                 config.max_cols,
                 config.max_rows,
                 config.elements,
@@ -115,8 +117,10 @@ impl GameApp {
         } else {
             let gen_diff = config.pick_gen_difficulty(&mut self.rng);
             let play_diff = config.play_difficulty_for(gen_diff);
-            let def = generate_custom_level_with_max_size(
+            let def = generate_custom_level_with_size_range(
                 gen_diff,
+                config.min_cols,
+                config.min_rows,
                 config.max_cols,
                 config.max_rows,
                 &mut self.rng,

@@ -109,6 +109,8 @@ pub struct EndlessConfig {
     pub hard: bool,
     pub custom: bool,
     pub elements: EndlessElements,
+    pub min_cols: usize,
+    pub min_rows: usize,
     pub max_cols: usize,
     pub max_rows: usize,
     pub rules: EndlessRules,
@@ -122,8 +124,10 @@ impl Default for EndlessConfig {
             hard: true,
             custom: false,
             elements: EndlessElements::default(),
-            max_cols: 8,
-            max_rows: 6,
+            min_cols: MIN_GEN_COLS,
+            min_rows: MIN_GEN_ROWS,
+            max_cols: MAX_GRID_COLS,
+            max_rows: MAX_GRID_ROWS,
             rules: EndlessRules::MatchLevel,
         }
     }
@@ -131,8 +135,16 @@ impl Default for EndlessConfig {
 
 impl EndlessConfig {
     pub fn sanitized(mut self) -> Self {
+        self.min_cols = self.min_cols.clamp(MIN_GEN_COLS, MAX_GRID_COLS);
+        self.min_rows = self.min_rows.clamp(MIN_GEN_ROWS, MAX_GRID_ROWS);
         self.max_cols = self.max_cols.clamp(MIN_GEN_COLS, MAX_GRID_COLS);
         self.max_rows = self.max_rows.clamp(MIN_GEN_ROWS, MAX_GRID_ROWS);
+        if self.min_cols > self.max_cols {
+            self.min_cols = self.max_cols;
+        }
+        if self.min_rows > self.max_rows {
+            self.min_rows = self.max_rows;
+        }
         self.elements = self.elements.sanitized();
         if !self.custom && !(self.easy || self.medium || self.hard) {
             self.easy = true;
@@ -176,14 +188,36 @@ impl EndlessConfig {
         }
     }
 
+    pub fn adjust_min_cols(&mut self, delta: i8) {
+        self.min_cols = (self.min_cols as isize + delta as isize)
+            .clamp(MIN_GEN_COLS as isize, MAX_GRID_COLS as isize) as usize;
+        if self.max_cols < self.min_cols {
+            self.max_cols = self.min_cols;
+        }
+    }
+
+    pub fn adjust_min_rows(&mut self, delta: i8) {
+        self.min_rows = (self.min_rows as isize + delta as isize)
+            .clamp(MIN_GEN_ROWS as isize, MAX_GRID_ROWS as isize) as usize;
+        if self.max_rows < self.min_rows {
+            self.max_rows = self.min_rows;
+        }
+    }
+
     pub fn adjust_max_cols(&mut self, delta: i8) {
         self.max_cols = (self.max_cols as isize + delta as isize)
             .clamp(MIN_GEN_COLS as isize, MAX_GRID_COLS as isize) as usize;
+        if self.min_cols > self.max_cols {
+            self.min_cols = self.max_cols;
+        }
     }
 
     pub fn adjust_max_rows(&mut self, delta: i8) {
         self.max_rows = (self.max_rows as isize + delta as isize)
             .clamp(MIN_GEN_ROWS as isize, MAX_GRID_ROWS as isize) as usize;
+        if self.min_rows > self.max_rows {
+            self.min_rows = self.max_rows;
+        }
     }
 
     pub fn enabled_difficulties(self) -> Vec<GenDifficulty> {

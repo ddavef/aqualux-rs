@@ -381,36 +381,64 @@ pub fn build_modal_buttons(
                     hover_sfx: None,
                 },
                 UiButton {
+                    id: "end_min_cols_dec",
+                    rect: Rect::new(203.0, 298.0, 26.0, 24.0),
+                    action: UiAction::EndlessAdjustMinCols(-1),
+                    enabled: cfg.min_cols > MIN_GEN_COLS,
+                    hover_sfx: Some("PopTwoSound"),
+                },
+                UiButton {
+                    id: "end_min_cols_inc",
+                    rect: Rect::new(259.0, 298.0, 26.0, 24.0),
+                    action: UiAction::EndlessAdjustMinCols(1),
+                    enabled: cfg.min_cols < MAX_GRID_COLS,
+                    hover_sfx: Some("PopTwoSound"),
+                },
+                UiButton {
+                    id: "end_min_rows_dec",
+                    rect: Rect::new(299.0, 298.0, 26.0, 24.0),
+                    action: UiAction::EndlessAdjustMinRows(-1),
+                    enabled: cfg.min_rows > MIN_GEN_ROWS,
+                    hover_sfx: Some("PopTwoSound"),
+                },
+                UiButton {
+                    id: "end_min_rows_inc",
+                    rect: Rect::new(355.0, 298.0, 26.0, 24.0),
+                    action: UiAction::EndlessAdjustMinRows(1),
+                    enabled: cfg.min_rows < MAX_GRID_ROWS,
+                    hover_sfx: Some("PopTwoSound"),
+                },
+                UiButton {
                     id: "end_cols_dec",
-                    rect: Rect::new(203.0, 308.0, 26.0, 24.0),
+                    rect: Rect::new(203.0, 332.0, 26.0, 24.0),
                     action: UiAction::EndlessAdjustMaxCols(-1),
                     enabled: cfg.max_cols > MIN_GEN_COLS,
                     hover_sfx: Some("PopTwoSound"),
                 },
                 UiButton {
                     id: "end_cols_inc",
-                    rect: Rect::new(259.0, 308.0, 26.0, 24.0),
+                    rect: Rect::new(259.0, 332.0, 26.0, 24.0),
                     action: UiAction::EndlessAdjustMaxCols(1),
                     enabled: cfg.max_cols < MAX_GRID_COLS,
                     hover_sfx: Some("PopTwoSound"),
                 },
                 UiButton {
                     id: "end_rows_dec",
-                    rect: Rect::new(299.0, 308.0, 26.0, 24.0),
+                    rect: Rect::new(299.0, 332.0, 26.0, 24.0),
                     action: UiAction::EndlessAdjustMaxRows(-1),
                     enabled: cfg.max_rows > MIN_GEN_ROWS,
                     hover_sfx: Some("PopTwoSound"),
                 },
                 UiButton {
                     id: "end_rows_inc",
-                    rect: Rect::new(355.0, 308.0, 26.0, 24.0),
+                    rect: Rect::new(355.0, 332.0, 26.0, 24.0),
                     action: UiAction::EndlessAdjustMaxRows(1),
                     enabled: cfg.max_rows < MAX_GRID_ROWS,
                     hover_sfx: Some("PopTwoSound"),
                 },
                 UiButton {
                     id: "end_rules",
-                    rect: Rect::new(178.0, 344.0, 212.0, 26.0),
+                    rect: Rect::new(178.0, 366.0, 212.0, 26.0),
                     action: UiAction::EndlessCycleRules,
                     enabled: true,
                     hover_sfx: Some("PopTwoSound"),
@@ -1481,106 +1509,114 @@ fn render_endless_setup_modal(
         );
     }
 
-    fonts.draw(
-        canvas,
-        FontFamily::Neuropol,
-        84.0,
-        310.0,
-        16.0,
-        (255, 255, 255),
-        TextAlign::Left,
-        "Max Grid:",
-    );
-    let draw_step = |canvas: &mut Canvas, x_center: f32, rect: Rect, label: &str, enabled: bool| {
-        let hov = enabled && rect.contains(mouse_pos.0, mouse_pos.1);
-        draw_text_button(
-            canvas,
-            fonts,
-            x_center,
-            310.0,
-            16.0,
-            TextAlign::Center,
-            label,
-            hov,
-            None,
-            if enabled { 1.0 } else { 0.35 },
-        );
-    };
-    draw_step(
-        canvas,
-        216.0,
-        Rect::new(203.0, 308.0, 26.0, 24.0),
-        "[-]",
-        cfg.max_cols > MIN_GEN_COLS,
-    );
-    fonts.draw(
-        canvas,
-        FontFamily::Neuropol,
-        244.0,
-        310.0,
-        16.0,
-        (255, 255, 255),
-        TextAlign::Center,
-        &cfg.max_cols.to_string(),
-    );
-    draw_step(
-        canvas,
-        272.0,
-        Rect::new(259.0, 308.0, 26.0, 24.0),
-        "[+]",
-        cfg.max_cols < MAX_GRID_COLS,
-    );
-    fonts.draw(
-        canvas,
-        FontFamily::Neuropol,
-        292.0,
-        311.0,
-        15.0,
-        (0xC0, 0xD4, 0xF0),
-        TextAlign::Center,
-        "x",
-    );
-    draw_step(
-        canvas,
-        312.0,
-        Rect::new(299.0, 308.0, 26.0, 24.0),
-        "[-]",
-        cfg.max_rows > MIN_GEN_ROWS,
-    );
-    fonts.draw(
-        canvas,
-        FontFamily::Neuropol,
-        340.0,
-        310.0,
-        16.0,
-        (255, 255, 255),
-        TextAlign::Center,
-        &cfg.max_rows.to_string(),
-    );
-    draw_step(
-        canvas,
-        368.0,
-        Rect::new(355.0, 308.0, 26.0, 24.0),
-        "[+]",
-        cfg.max_rows < MAX_GRID_ROWS,
-    );
+    let draw_grid_stepper_row =
+        |canvas: &mut Canvas, label: &str, row_y: f32, cols_val: usize, rows_val: usize| {
+            let text_y = row_y + 2.0;
+            fonts.draw(
+                canvas,
+                FontFamily::Neuropol,
+                84.0,
+                text_y,
+                16.0,
+                (255, 255, 255),
+                TextAlign::Left,
+                label,
+            );
+            let draw_step =
+                |canvas: &mut Canvas, x_center: f32, rect: Rect, txt: &str, enabled: bool| {
+                    let hov = enabled && rect.contains(mouse_pos.0, mouse_pos.1);
+                    draw_text_button(
+                        canvas,
+                        fonts,
+                        x_center,
+                        text_y,
+                        16.0,
+                        TextAlign::Center,
+                        txt,
+                        hov,
+                        None,
+                        if enabled { 1.0 } else { 0.35 },
+                    );
+                };
+            draw_step(
+                canvas,
+                216.0,
+                Rect::new(203.0, row_y, 26.0, 24.0),
+                "[-]",
+                cols_val > MIN_GEN_COLS,
+            );
+            fonts.draw(
+                canvas,
+                FontFamily::Neuropol,
+                244.0,
+                text_y,
+                16.0,
+                (255, 255, 255),
+                TextAlign::Center,
+                &cols_val.to_string(),
+            );
+            draw_step(
+                canvas,
+                272.0,
+                Rect::new(259.0, row_y, 26.0, 24.0),
+                "[+]",
+                cols_val < MAX_GRID_COLS,
+            );
+            fonts.draw(
+                canvas,
+                FontFamily::Neuropol,
+                292.0,
+                text_y + 1.0,
+                15.0,
+                (0xC0, 0xD4, 0xF0),
+                TextAlign::Center,
+                "x",
+            );
+            draw_step(
+                canvas,
+                312.0,
+                Rect::new(299.0, row_y, 26.0, 24.0),
+                "[-]",
+                rows_val > MIN_GEN_ROWS,
+            );
+            fonts.draw(
+                canvas,
+                FontFamily::Neuropol,
+                340.0,
+                text_y,
+                16.0,
+                (255, 255, 255),
+                TextAlign::Center,
+                &rows_val.to_string(),
+            );
+            draw_step(
+                canvas,
+                368.0,
+                Rect::new(355.0, row_y, 26.0, 24.0),
+                "[+]",
+                rows_val < MAX_GRID_ROWS,
+            );
+        };
+
+    draw_grid_stepper_row(canvas, "Min Grid:", 298.0, cfg.min_cols, cfg.min_rows);
+    draw_grid_stepper_row(canvas, "Max Grid:", 332.0, cfg.max_cols, cfg.max_rows);
 
     fonts.draw(
         canvas,
         FontFamily::Neuropol,
         84.0,
-        348.0,
+        370.0,
         16.0,
         (255, 255, 255),
         TextAlign::Left,
         "Rules:",
     );
-    let r_rules = Rect::new(178.0, 344.0, 212.0, 26.0);
+    let r_rules = Rect::new(178.0, 366.0, 212.0, 26.0);
     draw_plain_text_button(
         canvas,
         fonts,
         388.0,
-        348.0,
+        370.0,
         16.0,
         TextAlign::Right,
         cfg.rules.label(),

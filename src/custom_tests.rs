@@ -6,7 +6,8 @@ use crate::custom::{CustomPackStore, LoadedPack, PackSource, sanitize_pack_id, v
 use crate::game::Difficulty;
 use crate::game::generator::{
     GenDifficulty, MIN_GEN_COLS, MIN_GEN_ROWS, generate_custom_level,
-    generate_custom_level_with_elements, generate_custom_level_with_max_size,
+    generate_custom_level_with_elements, generate_custom_level_with_elements_and_size_range,
+    generate_custom_level_with_max_size, generate_custom_level_with_size_range,
 };
 use crate::game::level_io::{
     CustomPackFile, CustomPackMeta, MAX_CUSTOM_XML_BYTES, MAX_GRID_COLS, MAX_GRID_ROWS,
@@ -1357,7 +1358,8 @@ fn endless_mode_setup_difficulty_max_grid_progression_retry_and_no_persistence()
 
     let mut cfg = EndlessConfig::default();
     assert!(cfg.easy && cfg.medium && cfg.hard);
-    assert_eq!((cfg.max_cols, cfg.max_rows), (8, 6));
+    assert_eq!((cfg.min_cols, cfg.min_rows), (MIN_GEN_COLS, MIN_GEN_ROWS));
+    assert_eq!((cfg.max_cols, cfg.max_rows), (MAX_GRID_COLS, MAX_GRID_ROWS));
     assert!(cfg.any_enabled());
     assert_eq!(
         cfg.enabled_difficulties(),
@@ -1380,17 +1382,32 @@ fn endless_mode_setup_difficulty_max_grid_progression_retry_and_no_persistence()
         Difficulty::Hard
     );
 
-    // Max grid clamping across MIN_GEN..=MAX_GRID
+    // Min/max grid clamping across MIN_GEN..=MAX_GRID and push-along coupling (min <= max)
     for _ in 0..10 {
         cfg.adjust_max_cols(-1);
         cfg.adjust_max_rows(-1);
     }
     assert_eq!((cfg.max_cols, cfg.max_rows), (MIN_GEN_COLS, MIN_GEN_ROWS));
+    assert_eq!((cfg.min_cols, cfg.min_rows), (MIN_GEN_COLS, MIN_GEN_ROWS));
     for _ in 0..15 {
         cfg.adjust_max_cols(1);
         cfg.adjust_max_rows(1);
     }
     assert_eq!((cfg.max_cols, cfg.max_rows), (MAX_GRID_COLS, MAX_GRID_ROWS));
+    // Pushing min past max drags max up; pulling max below min pulls min down
+    cfg.adjust_max_cols(-4); // 6
+    cfg.adjust_max_rows(-3); // 5
+    for _ in 0..4 {
+        cfg.adjust_min_cols(1); // 4 -> 8 pushes max 6 -> 8
+        cfg.adjust_min_rows(1); // 3 -> 7 pushes max 5 -> 7
+    }
+    assert_eq!((cfg.min_cols, cfg.max_cols), (8, 8));
+    assert_eq!((cfg.min_rows, cfg.max_rows), (7, 7));
+    cfg.adjust_max_cols(-2);
+    cfg.adjust_max_rows(-2);
+    assert_eq!((cfg.min_cols, cfg.max_cols), (6, 6));
+    assert_eq!((cfg.min_rows, cfg.max_rows), (5, 5));
+    cfg = EndlessConfig::default();
 
     // Generator respects both tight small bounds (4x3) and max bounds (10x8)
     for (max_c, max_r) in [(MIN_GEN_COLS, MIN_GEN_ROWS), (MAX_GRID_COLS, MAX_GRID_ROWS)] {
@@ -1475,12 +1492,12 @@ fn endless_mode_setup_difficulty_max_grid_progression_retry_and_no_persistence()
     ));
     assert_eq!(app.screen, Screen::Title);
 
-    // Enable Hard only, lower max grid from 8x6 to 5x4, cycle rules MatchLevel -> Hard, then start run
+    // Enable Hard only, lower max grid from 10x8 to 5x4, cycle rules MatchLevel -> Hard, then start run
     app.trigger_action(UiAction::EndlessToggleDifficulty(GenDifficulty::Hard));
-    for _ in 0..3 {
+    for _ in 0..5 {
         app.trigger_action(UiAction::EndlessAdjustMaxCols(-1));
     }
-    for _ in 0..2 {
+    for _ in 0..4 {
         app.trigger_action(UiAction::EndlessAdjustMaxRows(-1));
     }
     app.trigger_action(UiAction::EndlessCycleRules);
@@ -1721,6 +1738,8 @@ fn endless_config_persists_per_profile_and_sanitizes_loaded_save() {
             rocks: false,
             ..Default::default()
         },
+        min_cols: 5,
+        min_rows: 4,
         max_cols: 6,
         max_rows: 5,
         rules: EndlessRules::Fixed(Difficulty::Easy),
@@ -1765,6 +1784,8 @@ fn endless_config_persists_per_profile_and_sanitizes_loaded_save() {
                         "movable": false,
                         "rotatable": false
                     },
+                    "min_cols": 9,
+                    "min_rows": 7,
                     "max_cols": 99,
                     "max_rows": 1,
                     "rules": "MatchLevel"
@@ -1780,6 +1801,8 @@ fn endless_config_persists_per_profile_and_sanitizes_loaded_save() {
             easy: true,
             medium: true,
             hard: true,
+            min_cols: 9,
+            min_rows: MIN_GEN_ROWS,
             max_cols: MAX_GRID_COLS,
             max_rows: MIN_GEN_ROWS,
             rules: EndlessRules::MatchLevel,
@@ -1818,14 +1841,16 @@ fn endless_config_persists_per_profile_and_sanitizes_loaded_save() {
             EndlessConfig::default()
         );
 
-        // Configure Alice: Hard only, 5x4, Fixed(Hard), and start run -> persists on Alice.
+        // Configure Alice: Hard only, min 5x4, max 6x5, Fixed(Hard), and start run -> persists on Alice.
         app.trigger_action(UiAction::OpenEndlessSetup);
         app.trigger_action(UiAction::EndlessToggleDifficulty(GenDifficulty::Easy));
         app.trigger_action(UiAction::EndlessToggleDifficulty(GenDifficulty::Medium));
-        for _ in 0..3 {
+        app.trigger_action(UiAction::EndlessAdjustMinCols(1));
+        app.trigger_action(UiAction::EndlessAdjustMinRows(1));
+        for _ in 0..4 {
             app.trigger_action(UiAction::EndlessAdjustMaxCols(-1));
         }
-        for _ in 0..2 {
+        for _ in 0..3 {
             app.trigger_action(UiAction::EndlessAdjustMaxRows(-1));
         }
         app.trigger_action(UiAction::EndlessCycleRules);
@@ -1837,8 +1862,10 @@ fn endless_config_persists_per_profile_and_sanitizes_loaded_save() {
             easy: false,
             medium: false,
             hard: true,
-            max_cols: 5,
-            max_rows: 4,
+            min_cols: 5,
+            min_rows: 4,
+            max_cols: 6,
+            max_rows: 5,
             rules: EndlessRules::Fixed(Difficulty::Hard),
             ..Default::default()
         };
@@ -1874,8 +1901,10 @@ fn endless_config_persists_per_profile_and_sanitizes_loaded_save() {
         );
         app.trigger_action(UiAction::EndlessToggleDifficulty(GenDifficulty::Medium));
         app.trigger_action(UiAction::EndlessToggleDifficulty(GenDifficulty::Hard));
-        app.trigger_action(UiAction::EndlessAdjustMaxCols(-1));
-        app.trigger_action(UiAction::EndlessAdjustMaxRows(-1));
+        for _ in 0..3 {
+            app.trigger_action(UiAction::EndlessAdjustMaxCols(-1));
+            app.trigger_action(UiAction::EndlessAdjustMaxRows(-1));
+        }
         app.trigger_action(UiAction::EndlessCycleRules);
         app.trigger_action(UiAction::StartEndlessRun);
 
@@ -1883,6 +1912,8 @@ fn endless_config_persists_per_profile_and_sanitizes_loaded_save() {
             easy: true,
             medium: false,
             hard: false,
+            min_cols: MIN_GEN_COLS,
+            min_rows: MIN_GEN_ROWS,
             max_cols: 7,
             max_rows: 5,
             rules: EndlessRules::Fixed(Difficulty::Easy),
@@ -2602,4 +2633,184 @@ fn generator_gate_magic_levels_are_varied_and_campaign_like() {
         saw_gate_plus_portal,
         "expected levels combining gate/magic and portals"
     );
+}
+
+#[test]
+fn endless_min_and_max_grid_range_and_modal_controls() {
+    let ranges = [
+        (6usize, 5usize, 8usize, 7usize),
+        (7, 6, 7, 6),
+        (10, 8, 10, 8),
+        (4, 3, 4, 3),
+    ];
+    for &(min_c, min_r, max_c, max_r) in &ranges {
+        for diff in [
+            GenDifficulty::Easy,
+            GenDifficulty::Medium,
+            GenDifficulty::Hard,
+        ] {
+            for seed in 0..4u64 {
+                let mut rng = StdRng::seed_from_u64(50_000 + seed * 31 + min_c as u64);
+                let lvl = generate_custom_level_with_size_range(
+                    diff, min_c, min_r, max_c, max_r, &mut rng,
+                );
+                assert!(
+                    (min_c..=max_c).contains(&lvl.cols) && (min_r..=max_r).contains(&lvl.rows),
+                    "preset {:?} level {}x{} out of range {}x{}..={}x{}",
+                    diff,
+                    lvl.cols,
+                    lvl.rows,
+                    min_c,
+                    min_r,
+                    max_c,
+                    max_r
+                );
+                assert!(validate_level_structure(&lvl).is_empty());
+                match solve_level(&lvl, Duration::from_millis(250)) {
+                    SolveOutcome::Solvable(res) => assert!(res.verified_by_sim),
+                    other => panic!(
+                        "range-bounded {:?} ({}x{}..={}x{}) not solvable: {:?}",
+                        diff, min_c, min_r, max_c, max_r, other
+                    ),
+                }
+            }
+        }
+
+        let mov_only = EndlessElements {
+            rotatable: false,
+            ..EndlessElements::default()
+        };
+        for el in [EndlessElements::default(), mov_only] {
+            for seed in 0..4u64 {
+                let mut rng = StdRng::seed_from_u64(55_000 + seed * 17 + min_r as u64);
+                let lvl = generate_custom_level_with_elements_and_size_range(
+                    min_c, min_r, max_c, max_r, el, &mut rng,
+                );
+                assert!(
+                    (min_c..=max_c).contains(&lvl.cols) && (min_r..=max_r).contains(&lvl.rows),
+                    "custom level {}x{} out of range {}x{}..={}x{}",
+                    lvl.cols,
+                    lvl.rows,
+                    min_c,
+                    min_r,
+                    max_c,
+                    max_r
+                );
+                assert!(validate_level_structure(&lvl).is_empty());
+                match solve_level(&lvl, Duration::from_millis(250)) {
+                    SolveOutcome::Solvable(res) => assert!(res.verified_by_sim),
+                    other => panic!(
+                        "range-bounded custom ({}x{}..={}x{}) not solvable: {:?}",
+                        min_c, min_r, max_c, max_r, other
+                    ),
+                }
+            }
+        }
+    }
+
+    let Some(path) = asset_file_if_present() else {
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("aqualux_minmax_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let primary = root.join("custom_packs");
+
+    let bundle = AssetBundle::load_from_path(path).expect("real assets load");
+    let mut app =
+        GameApp::new_with_custom_dir(bundle, Some(120), Some(&primary), test_gpu()).expect("init");
+    app.screen = Screen::Title;
+    app.trigger_action(UiAction::OpenEndlessSetup);
+
+    let stepper_ids = [
+        "end_min_cols_dec",
+        "end_min_cols_inc",
+        "end_min_rows_dec",
+        "end_min_rows_inc",
+        "end_cols_dec",
+        "end_cols_inc",
+        "end_rows_dec",
+        "end_rows_inc",
+    ];
+    let left_btns: Vec<_> = app
+        .current_buttons()
+        .into_iter()
+        .filter(|b| {
+            stepper_ids.contains(&b.id)
+                || matches!(
+                    b.id,
+                    "end_easy" | "end_med" | "end_hard" | "end_custom" | "end_rules"
+                )
+        })
+        .collect();
+    for id in stepper_ids {
+        let b = left_btns
+            .iter()
+            .find(|b| b.id == id)
+            .expect("stepper button");
+        assert!(b.rect.x >= 84.0 && b.rect.x + b.rect.w <= 406.0);
+        assert!(b.rect.y >= 290.0 && b.rect.y + b.rect.h <= 406.0);
+    }
+    for i in 0..left_btns.len() {
+        for j in (i + 1)..left_btns.len() {
+            let a = left_btns[i].rect;
+            let b = left_btns[j].rect;
+            let overlaps = a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+            assert!(
+                !overlaps,
+                "EndlessSetup buttons {} and {} overlap: {:?} vs {:?}",
+                left_btns[i].id, left_btns[j].id, a, b
+            );
+        }
+    }
+
+    // Default buttons: min dec disabled, max inc disabled
+    assert!(
+        left_btns
+            .iter()
+            .any(|b| b.id == "end_min_cols_dec" && !b.enabled)
+    );
+    assert!(
+        left_btns
+            .iter()
+            .any(|b| b.id == "end_min_rows_dec" && !b.enabled)
+    );
+    assert!(
+        left_btns
+            .iter()
+            .any(|b| b.id == "end_cols_inc" && !b.enabled)
+    );
+    assert!(
+        left_btns
+            .iter()
+            .any(|b| b.id == "end_rows_inc" && !b.enabled)
+    );
+
+    let mut canvas = Canvas::new();
+    canvas.begin_frame(1.0);
+    app.render(&mut canvas);
+
+    // Pin to 6x5..=7x6 via modal steppers and launch run
+    for _ in 0..2 {
+        app.trigger_action(UiAction::EndlessAdjustMinCols(1));
+        app.trigger_action(UiAction::EndlessAdjustMinRows(1));
+    }
+    for _ in 0..3 {
+        app.trigger_action(UiAction::EndlessAdjustMaxCols(-1));
+    }
+    for _ in 0..2 {
+        app.trigger_action(UiAction::EndlessAdjustMaxRows(-1));
+    }
+    app.trigger_action(UiAction::StartEndlessRun);
+    for _ in 0..45 {
+        app.update(0.05);
+    }
+    assert_eq!(app.screen, Screen::Playing);
+    let lvl = &app
+        .campaign_sim
+        .as_ref()
+        .expect("active endless level")
+        .level;
+    assert!((6..=7).contains(&lvl.cols) && (5..=6).contains(&lvl.rows));
+
+    let _ = fs::remove_dir_all(&root);
 }

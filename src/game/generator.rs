@@ -113,21 +113,56 @@ pub fn generate_custom_level_with_max_size(
     max_rows: usize,
     rng: &mut impl RngExt,
 ) -> LevelDef {
-    let mc = max_cols.clamp(MIN_GEN_COLS, MAX_GRID_COLS);
-    let mr = max_rows.clamp(MIN_GEN_ROWS, MAX_GRID_ROWS);
-    let spec = spec_for_difficulty(diff);
-
-    generate_from_spec(spec, mc, mr, rng).unwrap_or_else(|| fallback_level_within(diff, mc, mr))
+    generate_custom_level_with_size_range(diff, MIN_GEN_COLS, MIN_GEN_ROWS, max_cols, max_rows, rng)
 }
 
+pub fn generate_custom_level_with_size_range(
+    diff: GenDifficulty,
+    min_cols: usize,
+    min_rows: usize,
+    max_cols: usize,
+    max_rows: usize,
+    rng: &mut impl RngExt,
+) -> LevelDef {
+    let max_c = max_cols.clamp(MIN_GEN_COLS, MAX_GRID_COLS);
+    let max_r = max_rows.clamp(MIN_GEN_ROWS, MAX_GRID_ROWS);
+    let min_c = min_cols.clamp(MIN_GEN_COLS, max_c);
+    let min_r = min_rows.clamp(MIN_GEN_ROWS, max_r);
+    let spec = spec_for_difficulty(diff);
+
+    generate_from_spec(spec, min_c, min_r, max_c, max_r, rng)
+        .unwrap_or_else(|| fallback_level_within(diff, min_c, min_r, max_c, max_r))
+}
+
+#[cfg(test)]
 pub fn generate_custom_level_with_elements(
     max_cols: usize,
     max_rows: usize,
     elements: EndlessElements,
     rng: &mut impl RngExt,
 ) -> LevelDef {
-    let mc = max_cols.clamp(MIN_GEN_COLS, MAX_GRID_COLS);
-    let mr = max_rows.clamp(MIN_GEN_ROWS, MAX_GRID_ROWS);
+    generate_custom_level_with_elements_and_size_range(
+        MIN_GEN_COLS,
+        MIN_GEN_ROWS,
+        max_cols,
+        max_rows,
+        elements,
+        rng,
+    )
+}
+
+pub fn generate_custom_level_with_elements_and_size_range(
+    min_cols: usize,
+    min_rows: usize,
+    max_cols: usize,
+    max_rows: usize,
+    elements: EndlessElements,
+    rng: &mut impl RngExt,
+) -> LevelDef {
+    let max_c = max_cols.clamp(MIN_GEN_COLS, MAX_GRID_COLS);
+    let max_r = max_rows.clamp(MIN_GEN_ROWS, MAX_GRID_ROWS);
+    let min_c = min_cols.clamp(MIN_GEN_COLS, max_c);
+    let min_r = min_rows.clamp(MIN_GEN_ROWS, max_r);
     let elements = elements.sanitized();
     let spec = GenSpec {
         elements,
@@ -144,8 +179,8 @@ pub fn generate_custom_level_with_elements(
         rock_chance: 0.16,
     };
 
-    generate_from_spec(spec, mc, mr, rng)
-        .unwrap_or_else(|| fallback_level_with_elements(mc, mr, elements))
+    generate_from_spec(spec, min_c, min_r, max_c, max_r, rng)
+        .unwrap_or_else(|| fallback_level_with_elements(min_c, min_r, max_c, max_r, elements))
 }
 
 fn spec_for_difficulty(diff: GenDifficulty) -> GenSpec {
@@ -221,12 +256,16 @@ fn spec_for_difficulty(diff: GenDifficulty) -> GenSpec {
 
 fn generate_from_spec(
     spec: GenSpec,
-    mc: usize,
-    mr: usize,
+    min_c: usize,
+    min_r: usize,
+    max_c: usize,
+    max_r: usize,
     rng: &mut impl RngExt,
 ) -> Option<LevelDef> {
     for attempt in 0..36 {
-        let Some(mut lvl) = try_build_spec_candidate(spec, mc, mr, rng, attempt) else {
+        let Some(mut lvl) =
+            try_build_spec_candidate(spec, min_c, min_r, max_c, max_r, rng, attempt)
+        else {
             continue;
         };
         let SolveOutcome::Solvable(res) = solve_level(&lvl, Duration::from_millis(250)) else {
@@ -412,13 +451,15 @@ fn make_wall_tile(x: usize, y: usize, kind: WallKind, use_imm_wall: bool) -> Til
 }
 
 fn fallback_level_with_elements(
+    min_cols: usize,
+    min_rows: usize,
     max_cols: usize,
     max_rows: usize,
     elements: EndlessElements,
 ) -> LevelDef {
     let elements = elements.sanitized();
-    let cols = max_cols.clamp(MIN_GEN_COLS, 5);
-    let rows = max_rows.clamp(MIN_GEN_ROWS, 5);
+    let cols = min_cols.clamp(MIN_GEN_COLS, max_cols);
+    let rows = min_rows.clamp(MIN_GEN_ROWS, max_rows);
     let mid_y = rows / 2;
     let movable_only = !elements.rotatable;
     let mut tiles = Vec::with_capacity(cols * rows);
@@ -478,9 +519,15 @@ fn fallback_level_with_elements(
     fallback
 }
 
-fn fallback_level_within(diff: GenDifficulty, max_cols: usize, max_rows: usize) -> LevelDef {
-    let cols = max_cols.clamp(MIN_GEN_COLS, 5);
-    let rows = max_rows.clamp(MIN_GEN_ROWS, 5);
+fn fallback_level_within(
+    diff: GenDifficulty,
+    min_cols: usize,
+    min_rows: usize,
+    max_cols: usize,
+    max_rows: usize,
+) -> LevelDef {
+    let cols = min_cols.clamp(MIN_GEN_COLS, max_cols);
+    let rows = min_rows.clamp(MIN_GEN_ROWS, max_rows);
     let mid_y = rows / 2;
     let mut tiles = Vec::with_capacity(cols * rows);
     for y in 0..rows {
@@ -551,13 +598,15 @@ fn pick_interactive_flags(
 }
 
 fn pick_grid_and_min_len(
+    min_cols: usize,
+    min_rows: usize,
     max_cols: usize,
     max_rows: usize,
     richer_path: bool,
     rng: &mut impl RngExt,
 ) -> (usize, usize, usize) {
-    let cols = rng.random_range(MIN_GEN_COLS..=max_cols);
-    let rows = rng.random_range(MIN_GEN_ROWS..=max_rows);
+    let cols = rng.random_range(min_cols..=max_cols);
+    let rows = rng.random_range(min_rows..=max_rows);
     let avail = (cols * rows).saturating_sub(2);
     let max_feasible = (avail * 50 / 100).max(2);
     let target_min_len = if richer_path {
@@ -2154,8 +2203,11 @@ fn plan_gate_magic(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_build_spec_candidate(
     spec: GenSpec,
+    min_cols: usize,
+    min_rows: usize,
     max_cols: usize,
     max_rows: usize,
     rng: &mut impl RngExt,
@@ -2165,7 +2217,8 @@ fn try_build_spec_candidate(
     let want_portal = elements.portals && rng.random_bool(spec.portal_chance);
     let want_gate_magic = elements.gate_magic && rng.random_bool(spec.gate_magic_chance);
 
-    let (cols, rows, min_len) = pick_grid_and_min_len(max_cols, max_rows, want_gate_magic, rng);
+    let (cols, rows, min_len) =
+        pick_grid_and_min_len(min_cols, min_rows, max_cols, max_rows, want_gate_magic, rng);
 
     let layout = if want_portal {
         build_portal_topology(cols, rows, elements, want_gate_magic, rng)

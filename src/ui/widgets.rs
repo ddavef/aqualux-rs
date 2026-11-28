@@ -116,6 +116,8 @@ pub enum UiAction {
     EndlessToggleDifficulty(GenDifficulty),
     EndlessToggleCustom,
     EndlessToggleElement(EndlessElement),
+    EndlessAdjustMinCols(i8),
+    EndlessAdjustMinRows(i8),
     EndlessAdjustMaxCols(i8),
     EndlessAdjustMaxRows(i8),
     EndlessCycleRules,

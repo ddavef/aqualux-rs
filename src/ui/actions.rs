@@ -104,6 +104,16 @@ impl GameApp {
                     cfg.toggle_element(el);
                 }
             }
+            UiAction::EndlessAdjustMinCols(delta) => {
+                if let Some(ModalState::EndlessSetup(cfg)) = self.modals.last_mut() {
+                    cfg.adjust_min_cols(delta);
+                }
+            }
+            UiAction::EndlessAdjustMinRows(delta) => {
+                if let Some(ModalState::EndlessSetup(cfg)) = self.modals.last_mut() {
+                    cfg.adjust_min_rows(delta);
+                }
+            }
             UiAction::EndlessAdjustMaxCols(delta) => {
                 if let Some(ModalState::EndlessSetup(cfg)) = self.modals.last_mut() {
                     cfg.adjust_max_cols(delta);
