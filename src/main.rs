@@ -9,6 +9,7 @@ mod custom;
 #[cfg(test)]
 mod custom_tests;
 mod game;
+mod gamepad;
 #[cfg(test)]
 mod highlight_tests;
 #[cfg(test)]

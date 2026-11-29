@@ -168,6 +168,7 @@ impl LevelSim {
                 if sec < 3 && sec < t.last_alarm_sec {
                     t.warning_red = !t.warning_red;
                     events.push(SimEvent::PlaySfx("AlarmBeepSound"));
+                    events.push(SimEvent::AlarmPulse);
                 }
                 t.last_alarm_sec = sec;
                 if t.remaining <= 0.0 {
@@ -303,6 +304,7 @@ impl LevelSim {
                     self.score += 100;
                     events.push(SimEvent::PlayRandomBonusSfx);
                     events.push(SimEvent::ScoreBlurb(mx as f32 + 0.5, my as f32 + 0.5, 100));
+                    events.push(SimEvent::PortalEntered);
                     if self.selected == Some((mx, my)) {
                         self.selected = None;
                         self.select_age = 0.0;
@@ -349,6 +351,7 @@ impl LevelSim {
 
     fn trigger_magic_tiles(&mut self, events: &mut Vec<SimEvent>) {
         events.push(SimEvent::PlaySfx("TwistPieceSound"));
+        events.push(SimEvent::GateTriggered);
         for row in &mut self.tiles {
             for mt in row {
                 if mt.piece_type == PieceType::Pipe && mt.is_magic && !mt.has_filled {

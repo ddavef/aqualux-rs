@@ -296,6 +296,7 @@ pub struct AppConfig {
     pub hdr_paper_white_nits: f32,
     pub hdr_peak_nits: f32,
     pub target_fps: u32,
+    pub rumble: bool,
 }
 
 impl Default for AppConfig {
@@ -309,6 +310,7 @@ impl Default for AppConfig {
             hdr_paper_white_nits: HDR_PAPER_WHITE_DEFAULT,
             hdr_peak_nits: HDR_PEAK_DEFAULT,
             target_fps: 120,
+            rumble: true,
         }
     }
 }

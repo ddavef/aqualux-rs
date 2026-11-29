@@ -401,10 +401,22 @@ impl GameApp {
                     let ey = cy + dy as f32 * half;
                     self.leaks
                         .push(LeakEmitter::new((tx, ty), ey, exit_side, color));
+                    self.feedback.on_leak_erupt();
                 }
-                SimEvent::LevelWon(res) => self.on_campaign_win(res),
+                SimEvent::PipeRotated => self.feedback.on_pipe_rotated(),
+                SimEvent::PipesSwapped => self.feedback.on_pipes_swapped(),
+                SimEvent::GateTriggered => self.feedback.on_gate_triggered(),
+                SimEvent::PortalEntered => self.feedback.on_portal_entered(),
+                SimEvent::AlarmPulse => self.feedback.on_alarm_pulse(),
+                SimEvent::LevelWon(res) => {
+                    self.feedback.on_level_won();
+                    self.on_campaign_win(res);
+                }
                 SimEvent::LevelLost => self.on_campaign_fail(),
-                SimEvent::MatchWon => self.on_match_win(),
+                SimEvent::MatchWon => {
+                    self.feedback.on_level_won();
+                    self.on_match_win();
+                }
             }
         }
     }

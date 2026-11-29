@@ -34,6 +34,7 @@ pub struct OptionsLayout {
     pub music_y: f32,
     pub diff_y: f32,
     pub cb_y: f32,
+    pub rumble_y: f32,
     pub win_y: f32,
     pub hdr_y: f32,
     pub hdr_white_y: Option<f32>,
@@ -51,7 +52,8 @@ pub fn options_layout_for(allow_difficulty: bool, show_hdr_calibration: bool) ->
     let bx = 215.0;
     let diff_off = 125.0;
     let cb_off = if allow_difficulty { 168.0 } else { 138.0 };
-    let win_off = cb_off + 30.0;
+    let rumble_off = cb_off + 30.0;
+    let win_off = rumble_off + 30.0;
     let hdr_off = win_off + 30.0;
     let (white_off, peak_off, fps_off) = if show_hdr_calibration {
         (Some(hdr_off + 30.0), Some(hdr_off + 60.0), hdr_off + 92.0)
@@ -69,6 +71,7 @@ pub fn options_layout_for(allow_difficulty: bool, show_hdr_calibration: bool) ->
         music_y: base_y + 95.0,
         diff_y: base_y + diff_off,
         cb_y: base_y + cb_off,
+        rumble_y: base_y + rumble_off,
         win_y: base_y + win_off,
         hdr_y: base_y + hdr_off,
         hdr_white_y: white_off.map(|o| base_y + o),
@@ -186,6 +189,13 @@ pub fn build_modal_buttons(
                 id: "opt_cb",
                 rect: Rect::new(lay.bx + 20.0, lay.cb_y, 260.0, 22.0),
                 action: UiAction::ToggleColorBlind,
+                enabled: true,
+                hover_sfx: None,
+            });
+            out.push(UiButton {
+                id: "opt_rumble",
+                rect: Rect::new(lay.bx + 20.0, lay.rumble_y, 260.0, 22.0),
+                action: UiAction::ToggleRumble,
                 enabled: true,
                 hover_sfx: None,
             });
@@ -683,6 +693,15 @@ fn render_options_modal(
         "colorblind mode",
         save.config.color_blind,
         Rect::new(lay.bx + 20.0, lay.cb_y, 260.0, 22.0).contains(mouse_pos.0, mouse_pos.1),
+    );
+    draw_checkbox(
+        canvas,
+        fonts,
+        lay.bx + 20.0,
+        lay.rumble_y,
+        "controller rumble",
+        save.config.rumble,
+        Rect::new(lay.bx + 20.0, lay.rumble_y, 260.0, 22.0).contains(mouse_pos.0, mouse_pos.1),
     );
     draw_checkbox(
         canvas,

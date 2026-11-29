@@ -2,6 +2,7 @@
 // Copyright (C) 2026 ddavef aqualux-rs
 
 use crate::assets::AssetBundle;
+use crate::gamepad::SdlGamepadHost;
 use crate::render::{Canvas, GpuCore, HdrDisplayCaps, HdrOutputMode, LOGICAL_H, LOGICAL_W};
 use crate::save::SaveData;
 use crate::ui::GameApp;
@@ -92,6 +93,7 @@ struct Runner {
     modifiers: ModifiersState,
     cursor_phys: (f64, f64),
     win_size: (u32, u32),
+    gamepad: Option<SdlGamepadHost>,
 }
 
 fn monitor_refresh_hz(window: &Window) -> Option<u32> {
@@ -334,6 +336,9 @@ impl ApplicationHandler for Runner {
         };
         match event {
             WindowEvent::CloseRequested => {
+                if let Some(gp) = &mut self.gamepad {
+                    gp.stop_all_rumble();
+                }
                 app.save.save();
                 event_loop.exit();
             }
@@ -341,6 +346,12 @@ impl ApplicationHandler for Runner {
                 app.set_window_focused(focused);
                 if focused {
                     self.sync_hdr_surface(false);
+                } else {
+                    let fb = app.feedback_output();
+                    if let Some(gp) = &mut self.gamepad {
+                        gp.stop_all_rumble();
+                        gp.apply_feedback(0.05, fb);
+                    }
                 }
             }
             WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
@@ -449,7 +460,14 @@ impl ApplicationHandler for Runner {
                 let now = Instant::now();
                 let dt = now.duration_since(self.last_frame).as_secs_f32();
                 self.last_frame = now;
+                if let Some(gp) = &mut self.gamepad {
+                    gp.poll_events();
+                }
                 app.update(dt);
+                let fb = app.feedback_output();
+                if let Some(gp) = &mut self.gamepad {
+                    gp.apply_feedback(dt, fb);
+                }
                 let sync_req = app.sync_fullscreen_req;
                 let sync_hdr = app.sync_hdr_req;
                 let want_full = app.save.config.fullscreen;
@@ -464,6 +482,9 @@ impl ApplicationHandler for Runner {
                     self.apply_fullscreen(want_full);
                 }
                 if quit {
+                    if let Some(gp) = &mut self.gamepad {
+                        gp.stop_all_rumble();
+                    }
                     event_loop.exit();
                     return;
                 }
@@ -531,6 +552,7 @@ pub fn run_window(
         modifiers: ModifiersState::empty(),
         cursor_phys: (400.0, 300.0),
         win_size: (960, 720),
+        gamepad: SdlGamepadHost::try_init(),
     };
     event_loop
         .run_app(&mut runner)

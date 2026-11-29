@@ -29,6 +29,15 @@ serde_json = "1"
 directories = "6"
 rand = "0.10"
 
+[features]
+bundled-sdl3 = ["sdl3-sys/build-from-source-static"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sdl3-sys = { version = "0.7", features = ["use-pkg-config"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+sdl3-sys = { version = "0.7", features = ["build-from-source-static"] }
+
 [profile.release]
 opt-level = 3
 lto = "thin"

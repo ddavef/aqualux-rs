@@ -17,6 +17,11 @@ pub enum SimEvent {
     PlayRandomBonusSfx,
     ScoreBlurb(f32, f32, u32),
     LeakErupt(usize, usize, Side, GameColor),
+    PipeRotated,
+    PipesSwapped,
+    GateTriggered,
+    PortalEntered,
+    AlarmPulse,
     LevelWon(MetricResult),
     LevelLost,
     MatchWon,
@@ -236,6 +241,7 @@ impl LevelSim {
             self.select_age = 0.0;
             self.swapping_tiles = vec![(tx, ty)];
             events.push(SimEvent::PlaySfx("TwistPieceSound"));
+            events.push(SimEvent::PipeRotated);
             return events;
         }
         if let Some((sx, sy)) = self.selected {
@@ -251,6 +257,7 @@ impl LevelSim {
                 swap_grid_tiles_timed(&mut self.tiles, (sx, sy), (tx, ty), ACTION_TWEEN_SECS);
                 self.swapping_tiles = vec![(sx, sy), (tx, ty)];
                 events.push(SimEvent::PlaySfx("SwapTwoSound"));
+                events.push(SimEvent::PipesSwapped);
             } else {
                 self.selected = Some((tx, ty));
                 self.select_age = 0.0;
@@ -295,7 +302,7 @@ impl LevelSim {
             self.select_age = 0.0;
             swap_grid_tiles_timed(&mut self.tiles, from, to, ACTION_TWEEN_SECS);
             self.swapping_tiles = vec![from, to];
-            return vec![SimEvent::PlaySfx("SwapTwoSound")];
+            return vec![SimEvent::PlaySfx("SwapTwoSound"), SimEvent::PipesSwapped];
         }
         Vec::new()
     }

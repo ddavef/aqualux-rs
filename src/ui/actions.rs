@@ -22,6 +22,7 @@ impl GameApp {
                 | UiAction::SelectDifficultyRadio(_)
                 | UiAction::ToggleLevelOnlyCheckbox
                 | UiAction::ToggleColorBlind
+                | UiAction::ToggleRumble
                 | UiAction::ToggleWindowed
                 | UiAction::ToggleHdr
                 | UiAction::SetHdrPaperWhite(_)
@@ -389,6 +390,14 @@ impl GameApp {
             }
             UiAction::ToggleColorBlind => {
                 self.save.config.color_blind = !self.save.config.color_blind;
+            }
+            UiAction::ToggleRumble => {
+                self.save.config.rumble = !self.save.config.rumble;
+                if self.save.config.rumble {
+                    self.feedback.on_rumble_test();
+                } else {
+                    self.feedback.stop_rumble();
+                }
             }
             UiAction::ToggleWindowed => {
                 if let Some(f) = &mut self.options_pending_fullscreen {

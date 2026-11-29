@@ -208,6 +208,7 @@ pub enum UiAction {
     SetMusicVol(f32),
     SetSfxVol(f32),
     ToggleColorBlind,
+    ToggleRumble,
     ToggleWindowed,
     ToggleHdr,
     SetHdrPaperWhite(f32),

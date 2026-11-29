@@ -145,6 +145,7 @@ impl MatchSim {
             self.select_age = 0.0;
             self.swapping_tiles = vec![(tx, ty)];
             events.push(SimEvent::PlaySfx("TwistPieceSound"));
+            events.push(SimEvent::PipeRotated);
             return events;
         }
         if let Some((sx, sy)) = self.selected {
@@ -157,6 +158,7 @@ impl MatchSim {
                 swap_grid_tiles_timed(&mut self.play_tiles, (sx, sy), (tx, ty), ACTION_TWEEN_SECS);
                 self.swapping_tiles = vec![(sx, sy), (tx, ty)];
                 events.push(SimEvent::PlaySfx("SwapTwoSound"));
+                events.push(SimEvent::PipesSwapped);
             } else {
                 self.selected = Some((tx, ty));
                 self.select_age = 0.0;
@@ -190,6 +192,7 @@ impl MatchSim {
             swap_grid_tiles_timed(&mut self.play_tiles, from, to, ACTION_TWEEN_SECS);
             self.swapping_tiles = vec![from, to];
             events.push(SimEvent::PlaySfx("SwapTwoSound"));
+            events.push(SimEvent::PipesSwapped);
         }
         events
     }

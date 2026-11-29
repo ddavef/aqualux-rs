@@ -27,6 +27,7 @@ use crate::assets::AssetBundle;
 use crate::audio::AudioEngine;
 use crate::custom::CustomPackStore;
 use crate::game::{Difficulty, LevelDef, LevelSim, MatchSim, MetricResult};
+use crate::gamepad::{FeedbackContext, FeedbackOutput, GamepadFeedback};
 use crate::render::{
     BgAnimState, BoardLayout, FireworkBurst, GpuCore, LeakEmitter, Renderer, ScoreBlurbFx,
 };
@@ -176,6 +177,8 @@ pub struct GameApp {
     pub should_quit: bool,
     pub sync_fullscreen_req: bool,
     pub sync_hdr_req: bool,
+    pub(crate) window_focused: bool,
+    pub(crate) feedback: GamepadFeedback,
 }
 
 impl GameApp {
@@ -284,6 +287,8 @@ impl GameApp {
             should_quit: false,
             sync_fullscreen_req: false,
             sync_hdr_req: false,
+            window_focused: true,
+            feedback: GamepadFeedback::new(),
         })
     }
 
@@ -305,7 +310,15 @@ impl GameApp {
     }
 
     pub fn set_window_focused(&mut self, focused: bool) {
+        self.window_focused = focused;
         self.audio.set_window_focused(focused);
+        if !focused {
+            self.feedback.on_focus_lost();
+        }
+    }
+
+    pub fn feedback_output(&self) -> FeedbackOutput {
+        self.feedback.current_output()
     }
 
     pub(crate) fn push_modal(&mut self, modal: ModalState) {
@@ -394,6 +407,67 @@ impl GameApp {
 
     pub fn update(&mut self, dt: f32) {
         let dt = dt.clamp(0.0, 0.05);
+        self.update_inner(dt);
+        self.update_gamepad_feedback(dt);
+    }
+
+    fn update_gamepad_feedback(&mut self, dt: f32) {
+        let liquid_color = match self.screen {
+            Screen::Playing => self.campaign_sim.as_ref().map(|s| s.level.liquid_color),
+            Screen::MatchPlaying => self.match_sim.as_ref().map(|m| m.level.liquid_color),
+            Screen::Paused => self
+                .campaign_sim
+                .as_ref()
+                .map(|s| s.level.liquid_color)
+                .or_else(|| self.match_sim.as_ref().map(|m| m.level.liquid_color)),
+            _ => None,
+        };
+        let mut countdown_urgent = false;
+        let mut countdown_warning_red = false;
+        if self.screen == Screen::Playing
+            && self.modals.is_empty()
+            && let Some(sim) = &self.campaign_sim
+        {
+            for row in &sim.tiles {
+                for tile in row {
+                    if let Some(t) = &tile.timer
+                        && !t.fading
+                        && t.total > 3.0
+                        && t.remaining <= 3.0
+                    {
+                        countdown_urgent = true;
+                        countdown_warning_red |= t.warning_red;
+                    }
+                }
+            }
+        }
+        let summary_trophy = if self.screen == Screen::Summary {
+            self.summary_state.as_ref().map(|s| s.result.trophy)
+        } else {
+            None
+        };
+        let champion_ultralux = self.screen == Screen::Champion
+            && self
+                .champion_state
+                .as_ref()
+                .is_some_and(|c| !c.show_trophy_tip);
+        self.feedback.update(
+            dt,
+            FeedbackContext {
+                screen: self.screen,
+                window_focused: self.window_focused,
+                rumble_enabled: self.save.config.rumble,
+                liquid_color,
+                countdown_warning_red,
+                countdown_urgent,
+                has_active_leaks: !self.leaks.is_empty(),
+                summary_trophy,
+                champion_ultralux,
+            },
+        );
+    }
+
+    fn update_inner(&mut self, dt: f32) {
         self.time += dt;
         self.audio.update(dt);
         self.bg_anim.update(dt);
