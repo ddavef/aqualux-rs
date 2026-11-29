@@ -10,9 +10,10 @@ use sdl3_sys::gamepad::{
     SDL_CloseGamepad, SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY,
     SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_GAMEPAD_BUTTON_DPAD_LEFT,
     SDL_GAMEPAD_BUTTON_DPAD_RIGHT, SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_EAST,
-    SDL_GAMEPAD_BUTTON_NORTH, SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_START,
-    SDL_GAMEPAD_BUTTON_WEST, SDL_Gamepad, SDL_GetGamepadAxis, SDL_GetGamepadButton,
-    SDL_GetGamepads, SDL_OpenGamepad, SDL_RumbleGamepad, SDL_SetGamepadLED,
+    SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_NORTH, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,
+    SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_WEST, SDL_Gamepad,
+    SDL_GetGamepadAxis, SDL_GetGamepadButton, SDL_GetGamepads, SDL_OpenGamepad, SDL_RumbleGamepad,
+    SDL_SetGamepadLED,
 };
 use sdl3_sys::hints::{
     SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, SDL_HINT_JOYSTICK_ENHANCED_REPORTS, SDL_SetHint,
@@ -47,6 +48,8 @@ pub enum GamepadButton {
     East,
     West,
     North,
+    LeftShoulder,
+    RightShoulder,
     Start,
     RightTrigger,
 }
@@ -71,6 +74,8 @@ pub struct GamepadRawSnapshot {
     pub east: bool,
     pub west: bool,
     pub north: bool,
+    pub left_shoulder: bool,
+    pub right_shoulder: bool,
     pub start: bool,
 }
 
@@ -83,6 +88,8 @@ pub struct GamepadInputTracker {
     prev_east: bool,
     prev_west: bool,
     prev_north: bool,
+    prev_lshoulder: bool,
+    prev_rshoulder: bool,
     prev_start: bool,
     prev_rtrigger: bool,
 }
@@ -182,6 +189,18 @@ impl GamepadInputTracker {
             &mut self.prev_north,
             snap.north,
             GamepadButton::North,
+            &mut out,
+        );
+        Self::emit_btn(
+            &mut self.prev_lshoulder,
+            snap.left_shoulder,
+            GamepadButton::LeftShoulder,
+            &mut out,
+        );
+        Self::emit_btn(
+            &mut self.prev_rshoulder,
+            snap.right_shoulder,
+            GamepadButton::RightShoulder,
             &mut out,
         );
         Self::emit_btn(
@@ -638,6 +657,10 @@ impl SdlGamepadHost {
                 snap.east |= SDL_GetGamepadButton(pad.raw, SDL_GAMEPAD_BUTTON_EAST);
                 snap.west |= SDL_GetGamepadButton(pad.raw, SDL_GAMEPAD_BUTTON_WEST);
                 snap.north |= SDL_GetGamepadButton(pad.raw, SDL_GAMEPAD_BUTTON_NORTH);
+                snap.left_shoulder |=
+                    SDL_GetGamepadButton(pad.raw, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
+                snap.right_shoulder |=
+                    SDL_GetGamepadButton(pad.raw, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
                 snap.start |= SDL_GetGamepadButton(pad.raw, SDL_GAMEPAD_BUTTON_START);
 
                 let lx = (SDL_GetGamepadAxis(pad.raw, SDL_GAMEPAD_AXIS_LEFTX) as f32 / 32767.0)

@@ -11,6 +11,7 @@ This repository contains zero copyrighted assets. You must supply your own *Aqua
 - Custom levels and level editor.
 - Endless game mode.
 - HDR effects.
+- Controller support (including dualsense exclusive features).
 
 ## Building
 

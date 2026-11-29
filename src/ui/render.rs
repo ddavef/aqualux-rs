@@ -9,7 +9,7 @@ use crate::ui::champion::{build_champion_buttons, render_champion_screen};
 use crate::ui::summary::{build_summary_buttons, render_summary_screen};
 use crate::ui::widgets::UiButton;
 use crate::ui::{
-    GameApp, InputMode, PlayMode, Screen, custom_hub, editor, hud, modals, splash, title,
+    GameApp, InputMode, PlayMode, Screen, custom_hub, editor, hud, modals, nav, splash, title,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -123,6 +123,20 @@ impl GameApp {
             return;
         }
 
+        let ui_mouse_pos = if self.input_mode == InputMode::Gamepad {
+            self.ui_focus
+                .as_ref()
+                .map(|f| (f.rect.x + f.rect.w * 0.5, f.rect.y + f.rect.h * 0.5))
+                .unwrap_or((-999.0, -999.0))
+        } else {
+            self.mouse_pos
+        };
+        let bg_ui_mouse_pos = if self.input_mode == InputMode::Gamepad && !self.modals.is_empty() {
+            (-999.0, -999.0)
+        } else {
+            ui_mouse_pos
+        };
+
         if self.screen == Screen::Title {
             title::render_title_screen(
                 canvas,
@@ -139,7 +153,7 @@ impl GameApp {
                 self.title_wait_profile_latched,
                 self.title_hiding.as_ref().map(|h| h.0),
                 !self.modals.is_empty(),
-                self.mouse_pos,
+                bg_ui_mouse_pos,
             );
             if let Some(ch) = &self.champion_state {
                 render_champion_screen(
@@ -147,7 +161,7 @@ impl GameApp {
                     &self.renderer.bank,
                     &self.renderer.fonts,
                     ch,
-                    self.mouse_pos,
+                    bg_ui_mouse_pos,
                 );
             }
         } else if self.screen == Screen::CustomHub {
@@ -159,7 +173,7 @@ impl GameApp {
                 &self.renderer.fonts,
                 &self.custom_packs,
                 &self.custom_hub,
-                self.mouse_pos,
+                bg_ui_mouse_pos,
             );
         } else if self.screen == Screen::Editor {
             self.renderer
@@ -184,7 +198,7 @@ impl GameApp {
                     &self.renderer.bank,
                     &self.renderer.fonts,
                     ch,
-                    self.mouse_pos,
+                    bg_ui_mouse_pos,
                 );
             }
         } else {
@@ -207,7 +221,7 @@ impl GameApp {
                     _ => "Main Menu",
                 };
                 let pause_mouse = if self.modals.is_empty() {
-                    self.mouse_pos
+                    bg_ui_mouse_pos
                 } else {
                     (-999.0, -999.0)
                 };
@@ -231,7 +245,7 @@ impl GameApp {
                     &self.renderer.bank,
                     &self.renderer.fonts,
                     sum,
-                    self.mouse_pos,
+                    bg_ui_mouse_pos,
                 );
             }
         }
@@ -274,7 +288,20 @@ impl GameApp {
                 self.hdr_available,
                 self.hdr_manual_calibration,
                 self.time,
-                self.mouse_pos,
+                ui_mouse_pos,
+            );
+        }
+        let modal_ready =
+            self.modals.is_empty() || self.modal_ages.last().copied().unwrap_or(1.0) >= 0.2;
+        if self.input_mode == InputMode::Gamepad
+            && modal_ready
+            && let Some(focus) = &self.ui_focus
+        {
+            nav::draw_gamepad_ui_focus(
+                canvas,
+                focus.rect,
+                matches!(focus.target, nav::UiNavTarget::Slider(_)),
+                self.time,
             );
         }
         if let Some(sa) = self.splash_overlay_age {

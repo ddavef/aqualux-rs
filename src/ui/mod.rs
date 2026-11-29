@@ -13,6 +13,7 @@ pub mod hud;
 pub mod input;
 pub mod modal_actions;
 pub mod modals;
+pub mod nav;
 pub mod profiles;
 pub mod render;
 pub mod roller;
@@ -36,6 +37,7 @@ use crate::save::{LevelRecord, SaveData};
 use champion::ChampionState;
 use custom_hub::CustomHubState;
 use editor::EditorState;
+use nav::UiFocusState;
 use rand::rngs::StdRng;
 use std::path::Path;
 use std::sync::Arc;
@@ -179,6 +181,7 @@ pub struct GameApp {
     pub(crate) input_mode: InputMode,
     pub(crate) board_cursor: Option<(usize, usize)>,
     pub(crate) gamepad_hold_swap: Option<(usize, usize)>,
+    pub(crate) ui_focus: Option<UiFocusState>,
     pub time: f32,
     pub blurbs: Vec<ScoreBlurbFx>,
     pub leaks: Vec<LeakEmitter>,
@@ -292,6 +295,7 @@ impl GameApp {
             input_mode: InputMode::Mouse,
             board_cursor: None,
             gamepad_hold_swap: None,
+            ui_focus: None,
             time: 0.0,
             blurbs: Vec::new(),
             leaks: Vec::new(),
@@ -422,6 +426,7 @@ impl GameApp {
     pub fn update(&mut self, dt: f32) {
         let dt = dt.clamp(0.0, 0.05);
         self.update_inner(dt);
+        self.sync_ui_focus();
         self.update_gamepad_feedback(dt);
     }
 

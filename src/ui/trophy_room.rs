@@ -59,6 +59,29 @@ pub fn hit_test_trophy_slot(
     None
 }
 
+pub fn trophy_room_slot_entries(
+    assets: &AssetBundle,
+    bank: &TexBank,
+    save: &SaveData,
+    page: usize,
+) -> Vec<(usize, Rect, bool)> {
+    let total = assets.campaign_levels.len();
+    let total_slots = total + 4;
+    let start = page * PER_PAGE;
+    let (bw, bh) = slot_dims(bank);
+    let prof = save.active_profile();
+    let mut out = Vec::with_capacity(PER_PAGE);
+    for i in 0..PER_PAGE {
+        let slot = start + i;
+        if slot >= total_slots {
+            break;
+        }
+        let unlocked = slot < total && prof.is_some_and(|p| p.is_level_unlocked(slot));
+        out.push((slot, slot_rect(i, bw, bh), unlocked));
+    }
+    out
+}
+
 pub fn build_trophy_room_buttons(
     assets: &AssetBundle,
     bank: &TexBank,

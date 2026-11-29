@@ -64,6 +64,7 @@ impl GameApp {
             }
             self.input_mode = InputMode::Mouse;
             self.gamepad_hold_swap = None;
+            self.ui_focus = None;
         }
         self.mouse_pos = (x, y);
         if let Some(sl) = self.dragging_slider {
@@ -161,6 +162,7 @@ impl GameApp {
     pub fn on_mouse_down(&mut self, x: f32, y: f32) {
         self.input_mode = InputMode::Mouse;
         self.gamepad_hold_swap = None;
+        self.ui_focus = None;
         self.mouse_pos = (x, y);
         if let Some(ModalState::Options { allow_difficulty }) = self.modals.last() {
             let show_cal = self.hdr_available && self.hdr_manual_calibration;
@@ -464,7 +466,7 @@ impl GameApp {
 
     pub fn on_gamepad_event(&mut self, event: GamepadEvent) {
         self.input_mode = InputMode::Gamepad;
-        if !self.modals.is_empty() {
+        if self.handle_gamepad_ui(event) {
             if matches!(event, GamepadEvent::ButtonUp(GamepadButton::South)) {
                 self.gamepad_hold_swap = None;
             }
@@ -475,14 +477,6 @@ impl GameApp {
                 self.gamepad_hold_swap = None;
             }
             GamepadEvent::ButtonUp(_) => {}
-            _ if self.screen == Screen::Paused => {
-                if matches!(
-                    event,
-                    GamepadEvent::ButtonDown(GamepadButton::Start | GamepadButton::East)
-                ) {
-                    self.trigger_action(UiAction::ResumeGame);
-                }
-            }
             _ if self.screen == Screen::Playing && !self.is_board_busy() => {
                 self.handle_gamepad_campaign(event);
             }
@@ -653,7 +647,7 @@ impl GameApp {
                     self.audio.play_sfx("ClickOneSound");
                 }
             }
-            GamepadEvent::ButtonUp(_) => {}
+            GamepadEvent::ButtonDown(_) | GamepadEvent::ButtonUp(_) => {}
         }
     }
 
