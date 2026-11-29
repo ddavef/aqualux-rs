@@ -12,7 +12,7 @@ use crate::ui::editor::{
     PipeColorSlot, SolveStatus, editor_board_area,
 };
 use crate::ui::widgets::{ModalState, QuestionId, TextPromptPurpose, UiAction};
-use crate::ui::{GameApp, PlayMode, Screen};
+use crate::ui::{EditorGamepadZone, GameApp, PlayMode, Screen};
 use std::time::Duration;
 
 fn cycle_in<T: PartialEq + Copy>(list: &[T], cur: T) -> T {
@@ -64,6 +64,9 @@ impl GameApp {
         ));
         self.drag_start_tile = None;
         self.hovered_tile = None;
+        self.editor_gamepad_zone = EditorGamepadZone::Canvas;
+        self.editor_cursor = None;
+        self.gamepad_editor_painting = false;
         self.screen = Screen::Editor;
     }
 
@@ -89,10 +92,25 @@ impl GameApp {
         self.audio.clear_delayed();
         self.audio.stop_music();
         self.audio.play_music(music_for_background(&bg), true);
+        self.editor_gamepad_zone = EditorGamepadZone::Canvas;
+        self.gamepad_editor_painting = false;
+        self.clamp_editor_cursor();
         self.screen = Screen::Editor;
     }
 
+    fn clamp_editor_cursor(&mut self) {
+        if let (Some(ed), Some((cx, cy))) = (self.editor.as_ref(), self.editor_cursor) {
+            self.editor_cursor = Some((
+                cx.min(ed.draft.cols.saturating_sub(1)),
+                cy.min(ed.draft.rows.saturating_sub(1)),
+            ));
+        }
+    }
+
     pub fn close_editor_to_hub(&mut self) {
+        self.editor_gamepad_zone = EditorGamepadZone::Canvas;
+        self.editor_cursor = None;
+        self.gamepad_editor_painting = false;
         let restore = self.editor.take().map(|e| (e.pack_id, e.level_idx));
         self.open_custom_hub(self.custom_hub.play_focused);
         if let Some((pack_id, lvl_idx)) = restore {
@@ -162,17 +180,20 @@ impl GameApp {
                     let next = (ed.draft.cols as isize + delta as isize).max(1) as usize;
                     ed.resize_grid(next, ed.draft.rows);
                 }
+                self.clamp_editor_cursor();
             }
             UiAction::EditorResizeRows(delta) => {
                 if let Some(ed) = &mut self.editor {
                     let next = (ed.draft.rows as isize + delta as isize).max(1) as usize;
                     ed.resize_grid(ed.draft.cols, next);
                 }
+                self.clamp_editor_cursor();
             }
             UiAction::EditorUndo => {
                 if let Some(ed) = &mut self.editor
                     && ed.undo()
                 {
+                    self.clamp_editor_cursor();
                     self.audio.play_sfx("SwapTwoSound");
                 }
             }
@@ -180,6 +201,7 @@ impl GameApp {
                 if let Some(ed) = &mut self.editor
                     && ed.redo()
                 {
+                    self.clamp_editor_cursor();
                     self.audio.play_sfx("SwapTwoSound");
                 }
             }
@@ -632,6 +654,7 @@ impl GameApp {
     pub fn on_right_click(&mut self, x: f32, y: f32) {
         self.input_mode = crate::ui::InputMode::Mouse;
         self.gamepad_hold_swap = None;
+        self.gamepad_editor_painting = false;
         self.ui_focus = None;
         if self.screen != Screen::Editor || !self.modals.is_empty() {
             return;

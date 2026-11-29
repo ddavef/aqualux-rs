@@ -9,7 +9,8 @@ use crate::ui::champion::{build_champion_buttons, render_champion_screen};
 use crate::ui::summary::{build_summary_buttons, render_summary_screen};
 use crate::ui::widgets::UiButton;
 use crate::ui::{
-    GameApp, InputMode, PlayMode, Screen, custom_hub, editor, hud, modals, nav, splash, title,
+    EditorGamepadZone, GameApp, InputMode, PlayMode, Screen, custom_hub, editor, hud, modals, nav,
+    splash, title,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -179,14 +180,30 @@ impl GameApp {
             self.renderer
                 .draw_background(canvas, &self.assets, &self.bg_anim);
             if let Some(ed) = &self.editor {
+                let (editor_ui_mouse, gamepad_cell) =
+                    if self.input_mode == InputMode::Gamepad && self.modals.is_empty() {
+                        if self.editor_gamepad_zone == EditorGamepadZone::Canvas {
+                            let cell = self
+                                .editor_cursor
+                                .filter(|&(x, y)| x < ed.draft.cols && y < ed.draft.rows)
+                                .or(Some((ed.draft.cols / 2, ed.draft.rows / 2)));
+                            ((-999.0, -999.0), cell)
+                        } else {
+                            (bg_ui_mouse_pos, None)
+                        }
+                    } else {
+                        (self.mouse_pos, None)
+                    };
                 editor::render_editor(
                     canvas,
                     &mut self.renderer,
                     ed,
                     self.save.config.color_blind,
                     self.time,
-                    self.mouse_pos,
+                    editor_ui_mouse,
                     !self.modals.is_empty(),
+                    gamepad_cell,
+                    self.gamepad_editor_painting,
                 );
             }
         } else if self.screen == Screen::Champion {

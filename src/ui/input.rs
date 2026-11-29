@@ -8,7 +8,7 @@ use crate::ui::hud;
 use crate::ui::modals::{OPTIONS_SLIDER_X, options_layout_for};
 use crate::ui::title::TitleSubmenu;
 use crate::ui::widgets::{ModalState, QuestionId, UiAction};
-use crate::ui::{DragSlider, GameApp, InputMode, Screen};
+use crate::ui::{DragSlider, EditorGamepadZone, GameApp, InputMode, Screen};
 
 fn step_grid_pos(pos: (usize, usize), cols: usize, rows: usize, dir: GamepadDir) -> (usize, usize) {
     match dir {
@@ -64,6 +64,7 @@ impl GameApp {
             }
             self.input_mode = InputMode::Mouse;
             self.gamepad_hold_swap = None;
+            self.finish_gamepad_editor_stroke();
             self.ui_focus = None;
         }
         self.mouse_pos = (x, y);
@@ -162,6 +163,7 @@ impl GameApp {
     pub fn on_mouse_down(&mut self, x: f32, y: f32) {
         self.input_mode = InputMode::Mouse;
         self.gamepad_hold_swap = None;
+        self.finish_gamepad_editor_stroke();
         self.ui_focus = None;
         self.mouse_pos = (x, y);
         if let Some(ModalState::Options { allow_difficulty }) = self.modals.last() {
@@ -469,14 +471,19 @@ impl GameApp {
         if self.handle_gamepad_ui(event) {
             if matches!(event, GamepadEvent::ButtonUp(GamepadButton::South)) {
                 self.gamepad_hold_swap = None;
+                self.finish_gamepad_editor_stroke();
             }
             return;
         }
         match event {
             GamepadEvent::ButtonUp(GamepadButton::South) => {
                 self.gamepad_hold_swap = None;
+                self.finish_gamepad_editor_stroke();
             }
             GamepadEvent::ButtonUp(_) => {}
+            _ if self.screen == Screen::Editor => {
+                self.handle_gamepad_editor_canvas(event);
+            }
             _ if self.screen == Screen::Playing && !self.is_board_busy() => {
                 self.handle_gamepad_campaign(event);
             }
@@ -484,6 +491,168 @@ impl GameApp {
                 self.handle_gamepad_match(event);
             }
             _ => {}
+        }
+    }
+
+    fn finish_gamepad_editor_stroke(&mut self) {
+        if self.gamepad_editor_painting {
+            self.gamepad_editor_painting = false;
+            self.editor_mouse_up();
+        }
+    }
+
+    fn ensure_editor_cursor(&mut self) -> Option<(usize, usize)> {
+        let (cols, rows) = self
+            .editor
+            .as_ref()
+            .map(|ed| (ed.draft.cols, ed.draft.rows))?;
+        if cols == 0 || rows == 0 {
+            return None;
+        }
+        if let Some((x, y)) = self.editor_cursor
+            && x < cols
+            && y < rows
+        {
+            return Some((x, y));
+        }
+        let layout = BoardLayout::compute(cols, rows, editor_board_area());
+        let pos = layout
+            .hit_test(self.mouse_pos.0, self.mouse_pos.1)
+            .unwrap_or((cols / 2, rows / 2));
+        self.editor_cursor = Some(pos);
+        Some(pos)
+    }
+
+    fn handle_gamepad_editor_canvas(&mut self, event: GamepadEvent) {
+        match event {
+            GamepadEvent::ButtonUp(GamepadButton::South) => {
+                self.finish_gamepad_editor_stroke();
+            }
+            GamepadEvent::ButtonUp(_) => {}
+            GamepadEvent::ButtonDown(GamepadButton::North) => {
+                self.finish_gamepad_editor_stroke();
+                self.editor_gamepad_zone = EditorGamepadZone::Ui;
+                self.sync_ui_focus();
+                self.audio.play_sfx("ClickOneSound");
+            }
+            GamepadEvent::ButtonDown(GamepadButton::East) => {
+                self.finish_gamepad_editor_stroke();
+                self.trigger_action(UiAction::EditorBack);
+                self.sync_ui_focus();
+            }
+            GamepadEvent::ButtonDown(GamepadButton::Start) => {
+                self.finish_gamepad_editor_stroke();
+                self.trigger_action(UiAction::EditorTest);
+            }
+            GamepadEvent::ButtonDown(
+                btn @ (GamepadButton::LeftShoulder | GamepadButton::RightShoulder),
+            ) => {
+                if let Some(ed) = &mut self.editor {
+                    let all = EditorTool::ALL;
+                    let idx = all.iter().position(|&t| t == ed.tool).unwrap_or(0);
+                    let next = if btn == GamepadButton::RightShoulder {
+                        (idx + 1) % all.len()
+                    } else {
+                        (idx + all.len() - 1) % all.len()
+                    };
+                    ed.tool = all[next];
+                    self.audio.play_sfx("ClickOneSound");
+                }
+            }
+            GamepadEvent::ButtonDown(
+                btn @ (GamepadButton::LeftTrigger | GamepadButton::RightTrigger),
+            ) => {
+                if let Some(ed) = &mut self.editor {
+                    let delta = if btn == GamepadButton::RightTrigger {
+                        1
+                    } else {
+                        3
+                    };
+                    ed.brush_dir = (ed.brush_dir + delta) % 4;
+                    self.audio.play_sfx("ClickOneSound");
+                }
+            }
+            GamepadEvent::ButtonDown(GamepadButton::West) => {
+                let Some((cx, cy)) = self.ensure_editor_cursor() else {
+                    return;
+                };
+                if self
+                    .editor
+                    .as_mut()
+                    .is_some_and(|ed| ed.rotate_cell(cx, cy, 1))
+                {
+                    self.audio.play_sfx("TwistPieceSound");
+                    self.feedback.on_pipe_rotated();
+                }
+            }
+            GamepadEvent::ButtonDown(GamepadButton::South) => {
+                let Some((cx, cy)) = self.ensure_editor_cursor() else {
+                    return;
+                };
+                let is_rotate = self
+                    .editor
+                    .as_ref()
+                    .is_some_and(|ed| ed.tool == EditorTool::Rotate);
+                if is_rotate {
+                    if self
+                        .editor
+                        .as_mut()
+                        .is_some_and(|ed| ed.rotate_cell(cx, cy, 1))
+                    {
+                        self.audio.play_sfx("TwistPieceSound");
+                        self.feedback.on_pipe_rotated();
+                    }
+                } else {
+                    let painted = if let Some(ed) = &mut self.editor {
+                        ed.is_painting = true;
+                        ed.stroke_undo_pushed = false;
+                        ed.last_painted_cell = Some((cx, cy));
+                        let ok = ed.paint_cell(cx, cy, true);
+                        if ok {
+                            ed.stroke_undo_pushed = true;
+                        }
+                        ok
+                    } else {
+                        false
+                    };
+                    self.gamepad_editor_painting = true;
+                    if painted {
+                        self.audio.play_sfx("PopTwoSound");
+                        self.feedback.on_pipe_rotated();
+                    }
+                }
+            }
+            GamepadEvent::Dir(dir) => {
+                let Some((cx, cy)) = self.ensure_editor_cursor() else {
+                    return;
+                };
+                let Some((cols, rows)) = self
+                    .editor
+                    .as_ref()
+                    .map(|ed| (ed.draft.cols, ed.draft.rows))
+                else {
+                    return;
+                };
+                let (nx, ny) = step_grid_pos((cx, cy), cols, rows, dir);
+                if (nx, ny) == (cx, cy) {
+                    return;
+                }
+                self.editor_cursor = Some((nx, ny));
+                if self.gamepad_editor_painting
+                    && let Some(ed) = &mut self.editor
+                    && ed.is_painting
+                    && ed.tool.supports_drag_paint()
+                    && ed.last_painted_cell != Some((nx, ny))
+                {
+                    ed.last_painted_cell = Some((nx, ny));
+                    let need_undo = !ed.stroke_undo_pushed;
+                    if ed.paint_cell(nx, ny, need_undo) {
+                        ed.stroke_undo_pushed = true;
+                        self.audio.play_sfx("PopTwoSound");
+                        self.feedback.on_pipe_rotated();
+                    }
+                }
+            }
         }
     }
 

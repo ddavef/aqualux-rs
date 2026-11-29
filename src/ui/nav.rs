@@ -8,7 +8,7 @@ use crate::ui::modals::options_layout_for;
 use crate::ui::title::TitleSubmenu;
 use crate::ui::trophy_room::trophy_room_slot_entries;
 use crate::ui::widgets::{ModalState, UiAction, UiButton};
-use crate::ui::{GameApp, InputMode, Screen};
+use crate::ui::{EditorGamepadZone, GameApp, InputMode, Screen};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OptionsSliderKind {
@@ -38,6 +38,7 @@ pub(crate) enum UiNavContext {
     Modal { depth: usize, tag: u8 },
     Title(TitleSubmenu),
     CustomHub,
+    EditorUi,
     Paused,
     Summary,
     Champion,
@@ -303,6 +304,9 @@ impl GameApp {
                 Screen::Summary => (UiNavContext::Summary, true),
                 Screen::Champion => (UiNavContext::Champion, false),
                 Screen::CustomHub => (UiNavContext::CustomHub, false),
+                Screen::Editor if self.editor_gamepad_zone == EditorGamepadZone::Ui => {
+                    (UiNavContext::EditorUi, false)
+                }
                 Screen::Splash | Screen::Playing | Screen::MatchPlaying | Screen::Editor => {
                     return None;
                 }
@@ -344,6 +348,15 @@ impl GameApp {
                         == UiNavTarget::Action(UiAction::HubSelectPack(
                             self.custom_hub.selected_pack,
                         ))
+                })
+                .unwrap_or(0),
+            None if self.screen == Screen::Editor => self
+                .editor
+                .as_ref()
+                .and_then(|ed| {
+                    items.iter().position(|i| {
+                        i.target == UiNavTarget::Action(UiAction::EditorSelectTool(ed.tool))
+                    })
                 })
                 .unwrap_or(0),
             _ => 0,
@@ -500,6 +513,32 @@ impl GameApp {
                     self.trigger_action(act);
                 }
             }
+            None if self.screen == Screen::Editor => {
+                if next {
+                    let target = items
+                        .iter()
+                        .find(|i| i.id == "ed_verify")
+                        .or_else(|| items.iter().find(|i| i.id == "ed_props"))
+                        .or_else(|| items.iter().find(|i| i.rect.y >= 525.0));
+                    if let Some(item) = target {
+                        self.set_ui_focus(ctx, item.clone());
+                        self.audio.play_sfx("PopTwoSound");
+                    }
+                } else {
+                    let active_tool = self.editor.as_ref().map(|ed| ed.tool);
+                    let target = active_tool
+                        .and_then(|t| {
+                            items.iter().find(|i| {
+                                i.target == UiNavTarget::Action(UiAction::EditorSelectTool(t))
+                            })
+                        })
+                        .or_else(|| items.iter().find(|i| i.rect.y < 525.0));
+                    if let Some(item) = target {
+                        self.set_ui_focus(ctx, item.clone());
+                        self.audio.play_sfx("PopTwoSound");
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -562,7 +601,21 @@ impl GameApp {
                     self.sync_ui_focus();
                 }
             }
+            GamepadEvent::ButtonDown(GamepadButton::North)
+                if self.modals.is_empty() && self.screen == Screen::Editor =>
+            {
+                self.editor_gamepad_zone = EditorGamepadZone::Canvas;
+                self.ui_focus = None;
+                self.audio.play_sfx("ClickOneSound");
+                return true;
+            }
             GamepadEvent::ButtonDown(GamepadButton::East) => {
+                if self.modals.is_empty() && self.screen == Screen::Editor {
+                    self.editor_gamepad_zone = EditorGamepadZone::Canvas;
+                    self.ui_focus = None;
+                    self.audio.play_sfx("ClickOneSound");
+                    return true;
+                }
                 if matches!(
                     self.modals.last(),
                     Some(ModalState::Question {
@@ -592,6 +645,15 @@ impl GameApp {
                     }
                     Some(ModalState::EndlessSetup(cfg)) if cfg.any_enabled() => {
                         self.trigger_action(UiAction::StartEndlessRun)
+                    }
+                    Some(ModalState::LevelProps(_)) => {
+                        self.trigger_action(UiAction::PropsApply);
+                    }
+                    None if self.screen == Screen::Editor => {
+                        self.editor_gamepad_zone = EditorGamepadZone::Canvas;
+                        self.ui_focus = None;
+                        self.trigger_action(UiAction::EditorTest);
+                        return true;
                     }
                     None if self.screen == Screen::Paused => {
                         self.trigger_action(UiAction::ResumeGame)
@@ -667,7 +729,10 @@ mod tests {
             return;
         };
         let bundle = AssetBundle::load_from_path(path).expect("real assets should load");
-        let mut app = GameApp::new(bundle, Some(120), test_gpu()).expect("init app");
+        let tmp_dir = std::env::temp_dir().join("aqualux_nav_menu_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut app = GameApp::new_with_custom_dir(bundle, Some(120), Some(&tmp_dir), test_gpu())
+            .expect("init app");
         if !app.save.has_profile() {
             app.save.set_or_create_profile("TestPilot");
         }
@@ -1015,5 +1080,228 @@ mod tests {
         app.on_mouse_move(mx + 15.0, my + 15.0);
         assert_eq!(app.input_mode, InputMode::Mouse);
         assert!(app.ui_focus.is_none());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn left_trigger_hysteresis_in_input_tracker() {
+        use crate::gamepad::{GamepadInputTracker, GamepadRawSnapshot};
+        let mut tracker = GamepadInputTracker::default();
+        assert!(
+            tracker
+                .update(
+                    0.016,
+                    GamepadRawSnapshot {
+                        left_trigger: 0.40,
+                        ..Default::default()
+                    }
+                )
+                .is_empty()
+        );
+        assert_eq!(
+            tracker.update(
+                0.016,
+                GamepadRawSnapshot {
+                    left_trigger: 0.55,
+                    ..Default::default()
+                }
+            ),
+            vec![GamepadEvent::ButtonDown(GamepadButton::LeftTrigger)]
+        );
+        assert!(
+            tracker
+                .update(
+                    0.016,
+                    GamepadRawSnapshot {
+                        left_trigger: 0.35,
+                        ..Default::default()
+                    }
+                )
+                .is_empty()
+        );
+        assert_eq!(
+            tracker.update(
+                0.016,
+                GamepadRawSnapshot {
+                    left_trigger: 0.25,
+                    ..Default::default()
+                }
+            ),
+            vec![GamepadEvent::ButtonUp(GamepadButton::LeftTrigger)]
+        );
+    }
+
+    #[test]
+    fn editor_controller_canvas_paint_drag_rotate_palette_and_playtest() {
+        use crate::game::types::{PieceShape, PieceType};
+        use crate::ui::editor::EditorTool;
+
+        let Some(path) = asset_file_if_present() else {
+            return;
+        };
+        let bundle = AssetBundle::load_from_path(path).expect("real assets should load");
+        let tmp_dir = std::env::temp_dir().join("aqualux_nav_menu_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut app = GameApp::new_with_custom_dir(bundle, Some(120), Some(&tmp_dir), test_gpu())
+            .expect("init app");
+        app.custom_packs.packs = vec![LoadedPack {
+            id: "ed_gp_pack".to_string(),
+            path: PathBuf::new(),
+            source: PackSource::UserDir,
+            writable: true,
+            pack: CustomPackFile {
+                meta: CustomPackMeta {
+                    name: "Editor Pack".to_string(),
+                    author: "Tester".to_string(),
+                    description: String::new(),
+                },
+                levels: vec![default_starter_level(1)],
+            },
+        }];
+        app.custom_hub.selected_pack = 0;
+        app.custom_hub.selected_level = 0;
+        app.open_editor_for_selected_level();
+        assert_eq!(app.screen, Screen::Editor);
+        assert_eq!(app.editor_gamepad_zone, EditorGamepadZone::Canvas);
+
+        // 1. Dir enters Gamepad Canvas cursor & clamps at borders.
+        app.editor_cursor = Some((0, 0));
+        app.on_gamepad_event(GamepadEvent::Dir(GamepadDir::Left));
+        assert_eq!(app.editor_cursor, Some((0, 0)));
+        app.on_gamepad_event(GamepadEvent::Dir(GamepadDir::Up));
+        assert_eq!(app.editor_cursor, Some((0, 0)));
+
+        // 2. R1/L1 cycle tool; R2/L2 rotate brush orientation CW/CCW.
+        assert_eq!(app.editor.as_ref().unwrap().tool, EditorTool::Elbow);
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::RightShoulder));
+        assert_eq!(app.editor.as_ref().unwrap().tool, EditorTool::Straight);
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::LeftShoulder));
+        assert_eq!(app.editor.as_ref().unwrap().tool, EditorTool::Elbow);
+
+        assert_eq!(app.editor.as_ref().unwrap().brush_dir, 0);
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::RightTrigger));
+        assert_eq!(app.editor.as_ref().unwrap().brush_dir, 1);
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::LeftTrigger));
+        assert_eq!(app.editor.as_ref().unwrap().brush_dir, 0);
+
+        // 3. Hold South + Right + Right + Up drags & paints 3 Elbow cells as ONE Undo step.
+        app.editor_cursor = Some((0, 0));
+        let undo_before = app.editor.as_ref().unwrap().undo_stack.len();
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::South));
+        assert!(app.gamepad_editor_painting);
+        app.on_gamepad_event(GamepadEvent::Dir(GamepadDir::Right));
+        app.on_gamepad_event(GamepadEvent::Dir(GamepadDir::Right));
+        app.on_gamepad_event(GamepadEvent::ButtonUp(GamepadButton::South));
+        assert!(!app.gamepad_editor_painting);
+        assert_eq!(app.editor_cursor, Some((2, 0)));
+        {
+            let ed = app.editor.as_ref().unwrap();
+            assert_eq!(ed.undo_stack.len(), undo_before + 1);
+            for cx in 0..=2 {
+                let idx = ed.tile_index(cx, 0).unwrap();
+                assert_eq!(ed.draft.tiles[idx].shape, PieceShape::Elbow);
+                assert_eq!(ed.draft.tiles[idx].piece_type, PieceType::Pipe);
+            }
+        }
+
+        // 4. Render in Canvas mode shows controller ticks and hides mouse cursor.
+        let mut c = Canvas::new();
+        c.begin_frame(1.0);
+        app.render(&mut c);
+        let arrow_tid = app.renderer.bank.cursor(CursorKind::Arrow).unwrap().0;
+        assert!(
+            !c.cmds
+                .iter()
+                .any(|cmd| matches!(cmd, DrawCmd::SpriteTex(t, _) if *t == arrow_tid))
+        );
+        assert!(
+            c.cmds
+                .iter()
+                .any(|cmd| matches!(cmd, DrawCmd::Shape(sh) if (sh.meta[0] - 4.0).abs() < 0.1))
+        );
+
+        // 5. West (Square) rotates tile under cursor 90 deg CW directly.
+        let dir_before = {
+            let ed = app.editor.as_ref().unwrap();
+            let idx = ed.tile_index(2, 0).unwrap();
+            ed.draft.tiles[idx].direction
+        };
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::West));
+        {
+            let ed = app.editor.as_ref().unwrap();
+            let idx = ed.tile_index(2, 0).unwrap();
+            assert_eq!(ed.draft.tiles[idx].direction, (dir_before + 1) % 4);
+        }
+
+        // 6. North (Triangle) toggles to Ui zone; R1/L1 jump bottom bar <-> left palette;
+        //    Undo reverts stroke; East returns cleanly to Canvas without exiting editor.
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::North));
+        assert_eq!(app.editor_gamepad_zone, EditorGamepadZone::Ui);
+        assert_eq!(
+            app.ui_focus.as_ref().unwrap().target,
+            UiNavTarget::Action(UiAction::EditorSelectTool(EditorTool::Elbow))
+        );
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::RightShoulder));
+        assert!(app.ui_focus.as_ref().unwrap().rect.y >= 525.0);
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::LeftShoulder));
+        assert!(app.ui_focus.as_ref().unwrap().rect.y < 525.0);
+
+        // Render in Ui mode still hides software mouse cursor.
+        c.begin_frame(1.0);
+        app.render(&mut c);
+        assert!(
+            !c.cmds
+                .iter()
+                .any(|cmd| matches!(cmd, DrawCmd::SpriteTex(t, _) if *t == arrow_tid))
+        );
+
+        // Undo rotate and drag-paint via Ui bottom bar.
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::RightShoulder));
+        for _ in 0..8 {
+            if app.ui_focus.as_ref().unwrap().target == UiNavTarget::Action(UiAction::EditorUndo) {
+                break;
+            }
+            app.on_gamepad_event(GamepadEvent::Dir(GamepadDir::Left));
+        }
+        assert_eq!(
+            app.ui_focus.as_ref().unwrap().target,
+            UiNavTarget::Action(UiAction::EditorUndo)
+        );
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::South)); // undo rotate
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::South)); // undo 3-cell stroke
+        {
+            let ed = app.editor.as_ref().unwrap();
+            let idx = ed.tile_index(0, 0).unwrap();
+            assert_eq!(ed.draft.tiles[idx].piece_type, PieceType::Blocker);
+        }
+
+        // East returns from Ui zone back to Canvas zone cleanly.
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::East));
+        assert_eq!(app.screen, Screen::Editor);
+        assert_eq!(app.editor_gamepad_zone, EditorGamepadZone::Canvas);
+        assert!(app.ui_focus.is_none());
+
+        // 7. Start launches Playtest; return_to_editor restores Canvas mode.
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::Start));
+        assert_eq!(app.screen, Screen::Playing);
+        app.return_to_editor();
+        assert_eq!(app.screen, Screen::Editor);
+        assert_eq!(app.editor_gamepad_zone, EditorGamepadZone::Canvas);
+
+        // 8. East (Circle) on Canvas when dirty prompts ConfirmDiscardEditor; East cancels modal back to Editor;
+        //    when clean, East exits cleanly to CustomHub.
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::East));
+        assert!(matches!(
+            app.modals.last(),
+            Some(ModalState::Question { .. })
+        ));
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::East));
+        assert!(app.modals.is_empty());
+        assert_eq!(app.screen, Screen::Editor);
+
+        app.editor.as_mut().unwrap().dirty = false;
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::East));
+        assert_eq!(app.screen, Screen::CustomHub);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

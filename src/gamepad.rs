@@ -7,13 +7,13 @@ use sdl3_sys::events::{
     SDL_EVENT_GAMEPAD_ADDED, SDL_EVENT_GAMEPAD_REMOVED, SDL_Event, SDL_PollEvent,
 };
 use sdl3_sys::gamepad::{
-    SDL_CloseGamepad, SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY,
-    SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_GAMEPAD_BUTTON_DPAD_LEFT,
-    SDL_GAMEPAD_BUTTON_DPAD_RIGHT, SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_EAST,
-    SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_NORTH, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,
-    SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_WEST, SDL_Gamepad,
-    SDL_GetGamepadAxis, SDL_GetGamepadButton, SDL_GetGamepads, SDL_OpenGamepad, SDL_RumbleGamepad,
-    SDL_SetGamepadLED,
+    SDL_CloseGamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_GAMEPAD_AXIS_LEFTX,
+    SDL_GAMEPAD_AXIS_LEFTY, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, SDL_GAMEPAD_BUTTON_DPAD_DOWN,
+    SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, SDL_GAMEPAD_BUTTON_DPAD_UP,
+    SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_NORTH,
+    SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_START,
+    SDL_GAMEPAD_BUTTON_WEST, SDL_Gamepad, SDL_GetGamepadAxis, SDL_GetGamepadButton,
+    SDL_GetGamepads, SDL_OpenGamepad, SDL_RumbleGamepad, SDL_SetGamepadLED,
 };
 use sdl3_sys::hints::{
     SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, SDL_HINT_JOYSTICK_ENHANCED_REPORTS, SDL_SetHint,
@@ -51,6 +51,7 @@ pub enum GamepadButton {
     LeftShoulder,
     RightShoulder,
     Start,
+    LeftTrigger,
     RightTrigger,
 }
 
@@ -69,6 +70,7 @@ pub struct GamepadRawSnapshot {
     pub dpad_right: bool,
     pub left_x: f32,
     pub left_y: f32,
+    pub left_trigger: f32,
     pub right_trigger: f32,
     pub south: bool,
     pub east: bool,
@@ -91,6 +93,7 @@ pub struct GamepadInputTracker {
     prev_lshoulder: bool,
     prev_rshoulder: bool,
     prev_start: bool,
+    prev_ltrigger: bool,
     prev_rtrigger: bool,
 }
 
@@ -207,6 +210,18 @@ impl GamepadInputTracker {
             &mut self.prev_start,
             snap.start,
             GamepadButton::Start,
+            &mut out,
+        );
+
+        let cur_lt = if self.prev_ltrigger {
+            snap.left_trigger >= TRIGGER_RELEASE
+        } else {
+            snap.left_trigger >= TRIGGER_PRESS
+        };
+        Self::emit_btn(
+            &mut self.prev_ltrigger,
+            cur_lt,
+            GamepadButton::LeftTrigger,
             &mut out,
         );
 
@@ -673,6 +688,10 @@ impl SdlGamepadHost {
                     snap.left_x = lx;
                     snap.left_y = ly;
                 }
+                let lt = (SDL_GetGamepadAxis(pad.raw, SDL_GAMEPAD_AXIS_LEFT_TRIGGER).max(0) as f32
+                    / 32767.0)
+                    .clamp(0.0, 1.0);
+                snap.left_trigger = snap.left_trigger.max(lt);
                 let rt = (SDL_GetGamepadAxis(pad.raw, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER).max(0)
                     as f32
                     / 32767.0)

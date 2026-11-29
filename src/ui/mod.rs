@@ -65,6 +65,13 @@ pub enum InputMode {
     Gamepad,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditorGamepadZone {
+    #[default]
+    Canvas,
+    Ui,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum PlayMode {
     #[default]
@@ -182,6 +189,9 @@ pub struct GameApp {
     pub(crate) board_cursor: Option<(usize, usize)>,
     pub(crate) gamepad_hold_swap: Option<(usize, usize)>,
     pub(crate) ui_focus: Option<UiFocusState>,
+    pub(crate) editor_gamepad_zone: EditorGamepadZone,
+    pub(crate) editor_cursor: Option<(usize, usize)>,
+    pub(crate) gamepad_editor_painting: bool,
     pub time: f32,
     pub blurbs: Vec<ScoreBlurbFx>,
     pub leaks: Vec<LeakEmitter>,
@@ -296,6 +306,9 @@ impl GameApp {
             board_cursor: None,
             gamepad_hold_swap: None,
             ui_focus: None,
+            editor_gamepad_zone: EditorGamepadZone::Canvas,
+            editor_cursor: None,
+            gamepad_editor_painting: false,
             time: 0.0,
             blurbs: Vec::new(),
             leaks: Vec::new(),
@@ -331,6 +344,8 @@ impl GameApp {
         self.audio.set_window_focused(focused);
         if !focused {
             self.gamepad_hold_swap = None;
+            self.gamepad_editor_painting = false;
+            self.editor_mouse_up();
             self.feedback.on_focus_lost();
         }
     }
