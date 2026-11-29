@@ -224,6 +224,8 @@ impl GameApp {
         self.match_sim = None;
         self.summary_state = None;
         self.champion_state = None;
+        self.board_cursor = None;
+        self.gamepad_hold_swap = None;
         self.blurbs.clear();
         self.leaks.clear();
         self.fireworks.clear();
@@ -284,6 +286,8 @@ impl GameApp {
         self.campaign_sim = None;
         self.summary_state = None;
         self.champion_state = None;
+        self.board_cursor = None;
+        self.gamepad_hold_swap = None;
         self.leaks.clear();
         self.fireworks.clear();
         let base_score = self.display_base_score();
@@ -347,6 +351,8 @@ impl GameApp {
         self.match_sim = None;
         self.summary_state = None;
         self.champion_state = None;
+        self.board_cursor = None;
+        self.gamepad_hold_swap = None;
         self.board_pop_elapsed = None;
         self.board_hide = None;
         self.board_age = 0.0;

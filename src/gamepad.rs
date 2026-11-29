@@ -7,8 +7,12 @@ use sdl3_sys::events::{
     SDL_EVENT_GAMEPAD_ADDED, SDL_EVENT_GAMEPAD_REMOVED, SDL_Event, SDL_PollEvent,
 };
 use sdl3_sys::gamepad::{
-    SDL_CloseGamepad, SDL_Gamepad, SDL_GetGamepads, SDL_OpenGamepad, SDL_RumbleGamepad,
-    SDL_SetGamepadLED,
+    SDL_CloseGamepad, SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY,
+    SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_GAMEPAD_BUTTON_DPAD_LEFT,
+    SDL_GAMEPAD_BUTTON_DPAD_RIGHT, SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_EAST,
+    SDL_GAMEPAD_BUTTON_NORTH, SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_START,
+    SDL_GAMEPAD_BUTTON_WEST, SDL_Gamepad, SDL_GetGamepadAxis, SDL_GetGamepadButton,
+    SDL_GetGamepads, SDL_OpenGamepad, SDL_RumbleGamepad, SDL_SetGamepadLED,
 };
 use sdl3_sys::hints::{
     SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, SDL_HINT_JOYSTICK_ENHANCED_REPORTS, SDL_SetHint,
@@ -22,6 +26,195 @@ const LED_UPDATE_INTERVAL_SECS: f32 = 0.033;
 const RUMBLE_REFRESH_INTERVAL_SECS: f32 = 0.040;
 const RUMBLE_SAFETY_TIMEOUT_MS: u32 = 180;
 const RUMBLE_CHANGE_THRESHOLD: u16 = 2000;
+const STICK_ENGAGE: f32 = 0.45;
+const STICK_RELEASE: f32 = 0.28;
+const TRIGGER_PRESS: f32 = 0.50;
+const TRIGGER_RELEASE: f32 = 0.30;
+const DIR_REPEAT_INITIAL: f32 = 0.24;
+const DIR_REPEAT_INTERVAL: f32 = 0.085;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GamepadDir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GamepadButton {
+    South,
+    East,
+    West,
+    North,
+    Start,
+    RightTrigger,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GamepadEvent {
+    Dir(GamepadDir),
+    ButtonDown(GamepadButton),
+    ButtonUp(GamepadButton),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GamepadRawSnapshot {
+    pub dpad_up: bool,
+    pub dpad_down: bool,
+    pub dpad_left: bool,
+    pub dpad_right: bool,
+    pub left_x: f32,
+    pub left_y: f32,
+    pub right_trigger: f32,
+    pub south: bool,
+    pub east: bool,
+    pub west: bool,
+    pub north: bool,
+    pub start: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GamepadInputTracker {
+    stick_dir: Option<GamepadDir>,
+    held_dir: Option<GamepadDir>,
+    repeat_timer: f32,
+    prev_south: bool,
+    prev_east: bool,
+    prev_west: bool,
+    prev_north: bool,
+    prev_start: bool,
+    prev_rtrigger: bool,
+}
+
+impl GamepadInputTracker {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn update(&mut self, dt: f32, snap: GamepadRawSnapshot) -> Vec<GamepadEvent> {
+        let dt = dt.clamp(0.0, 0.05);
+        let mut out = Vec::new();
+
+        let dy = (snap.dpad_down as i8) - (snap.dpad_up as i8);
+        let dx = (snap.dpad_right as i8) - (snap.dpad_left as i8);
+        let dpad_dir = if dx != 0 && dy == 0 {
+            Some(if dx > 0 {
+                GamepadDir::Right
+            } else {
+                GamepadDir::Left
+            })
+        } else if dy != 0 && dx == 0 {
+            Some(if dy > 0 {
+                GamepadDir::Down
+            } else {
+                GamepadDir::Up
+            })
+        } else if dx != 0 && dy != 0 {
+            if matches!(self.held_dir, Some(GamepadDir::Up | GamepadDir::Down)) {
+                Some(if dy > 0 {
+                    GamepadDir::Down
+                } else {
+                    GamepadDir::Up
+                })
+            } else {
+                Some(if dx > 0 {
+                    GamepadDir::Right
+                } else {
+                    GamepadDir::Left
+                })
+            }
+        } else {
+            None
+        };
+
+        let mag = snap.left_x.hypot(snap.left_y);
+        if self.stick_dir.is_some() && mag < STICK_RELEASE {
+            self.stick_dir = None;
+        } else if mag >= STICK_ENGAGE || (self.stick_dir.is_some() && mag >= STICK_RELEASE) {
+            self.stick_dir = Some(if snap.left_x.abs() >= snap.left_y.abs() {
+                if snap.left_x >= 0.0 {
+                    GamepadDir::Right
+                } else {
+                    GamepadDir::Left
+                }
+            } else if snap.left_y >= 0.0 {
+                GamepadDir::Down
+            } else {
+                GamepadDir::Up
+            });
+        }
+
+        let cur_dir = dpad_dir.or(self.stick_dir);
+        if cur_dir != self.held_dir {
+            self.held_dir = cur_dir;
+            if let Some(d) = cur_dir {
+                out.push(GamepadEvent::Dir(d));
+                self.repeat_timer = DIR_REPEAT_INITIAL;
+            }
+        } else if let Some(d) = cur_dir {
+            self.repeat_timer -= dt;
+            while self.repeat_timer <= 0.0 {
+                out.push(GamepadEvent::Dir(d));
+                self.repeat_timer += DIR_REPEAT_INTERVAL;
+            }
+        }
+
+        Self::emit_btn(
+            &mut self.prev_south,
+            snap.south,
+            GamepadButton::South,
+            &mut out,
+        );
+        Self::emit_btn(
+            &mut self.prev_east,
+            snap.east,
+            GamepadButton::East,
+            &mut out,
+        );
+        Self::emit_btn(
+            &mut self.prev_west,
+            snap.west,
+            GamepadButton::West,
+            &mut out,
+        );
+        Self::emit_btn(
+            &mut self.prev_north,
+            snap.north,
+            GamepadButton::North,
+            &mut out,
+        );
+        Self::emit_btn(
+            &mut self.prev_start,
+            snap.start,
+            GamepadButton::Start,
+            &mut out,
+        );
+
+        let cur_rt = if self.prev_rtrigger {
+            snap.right_trigger >= TRIGGER_RELEASE
+        } else {
+            snap.right_trigger >= TRIGGER_PRESS
+        };
+        Self::emit_btn(
+            &mut self.prev_rtrigger,
+            cur_rt,
+            GamepadButton::RightTrigger,
+            &mut out,
+        );
+
+        out
+    }
+
+    fn emit_btn(prev: &mut bool, cur: bool, btn: GamepadButton, out: &mut Vec<GamepadEvent>) {
+        if cur && !*prev {
+            out.push(GamepadEvent::ButtonDown(btn));
+        } else if !cur && *prev {
+            out.push(GamepadEvent::ButtonUp(btn));
+        }
+        *prev = cur;
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FeedbackOutput {
@@ -400,6 +593,7 @@ struct ConnectedPad {
 
 pub struct SdlGamepadHost {
     pads: Vec<ConnectedPad>,
+    input: GamepadInputTracker,
 }
 
 impl SdlGamepadHost {
@@ -413,12 +607,60 @@ impl SdlGamepadHost {
                 return None;
             }
         }
-        let mut host = Self { pads: Vec::new() };
+        let mut host = Self {
+            pads: Vec::new(),
+            input: GamepadInputTracker::default(),
+        };
         host.open_existing_gamepads();
         Some(host)
     }
 
-    pub fn poll_events(&mut self) {
+    pub fn reset_input(&mut self) {
+        self.input.reset();
+    }
+
+    pub fn poll_input(&mut self, dt: f32, focused: bool) -> Vec<GamepadEvent> {
+        self.poll_events();
+        if !focused || self.pads.is_empty() {
+            self.input.reset();
+            return Vec::new();
+        }
+        let mut snap = GamepadRawSnapshot::default();
+        let mut best_stick_mag = 0.0_f32;
+        for pad in &self.pads {
+            // SAFETY: `pad.raw` is a valid opened `SDL_Gamepad` handle owned by `self.pads`.
+            unsafe {
+                snap.dpad_up |= SDL_GetGamepadButton(pad.raw, SDL_GAMEPAD_BUTTON_DPAD_UP);
+                snap.dpad_down |= SDL_GetGamepadButton(pad.raw, SDL_GAMEPAD_BUTTON_DPAD_DOWN);
+                snap.dpad_left |= SDL_GetGamepadButton(pad.raw, SDL_GAMEPAD_BUTTON_DPAD_LEFT);
+                snap.dpad_right |= SDL_GetGamepadButton(pad.raw, SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
+                snap.south |= SDL_GetGamepadButton(pad.raw, SDL_GAMEPAD_BUTTON_SOUTH);
+                snap.east |= SDL_GetGamepadButton(pad.raw, SDL_GAMEPAD_BUTTON_EAST);
+                snap.west |= SDL_GetGamepadButton(pad.raw, SDL_GAMEPAD_BUTTON_WEST);
+                snap.north |= SDL_GetGamepadButton(pad.raw, SDL_GAMEPAD_BUTTON_NORTH);
+                snap.start |= SDL_GetGamepadButton(pad.raw, SDL_GAMEPAD_BUTTON_START);
+
+                let lx = (SDL_GetGamepadAxis(pad.raw, SDL_GAMEPAD_AXIS_LEFTX) as f32 / 32767.0)
+                    .clamp(-1.0, 1.0);
+                let ly = (SDL_GetGamepadAxis(pad.raw, SDL_GAMEPAD_AXIS_LEFTY) as f32 / 32767.0)
+                    .clamp(-1.0, 1.0);
+                let mag = lx.hypot(ly);
+                if mag > best_stick_mag {
+                    best_stick_mag = mag;
+                    snap.left_x = lx;
+                    snap.left_y = ly;
+                }
+                let rt = (SDL_GetGamepadAxis(pad.raw, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER).max(0)
+                    as f32
+                    / 32767.0)
+                    .clamp(0.0, 1.0);
+                snap.right_trigger = snap.right_trigger.max(rt);
+            }
+        }
+        self.input.update(dt, snap)
+    }
+
+    fn poll_events(&mut self) {
         let mut ev = std::mem::MaybeUninit::<SDL_Event>::zeroed();
         // SAFETY: `SDL_PollEvent` writes an initialized `SDL_Event` when returning `true`.
         while unsafe { SDL_PollEvent(ev.as_mut_ptr()) } {
@@ -532,16 +774,17 @@ mod tests {
     use super::*;
     use crate::assets::AssetBundle;
     use crate::game::scoring::calculate_score;
-    use crate::game::types::TileDef;
-    use crate::game::{Difficulty, LevelDef, Side};
-    use crate::render::BoardLayout;
+    use crate::game::types::{PieceShape, PieceType, TileDef, TutorialMsg};
+    use crate::game::{Difficulty, LevelDef, LevelSim, MatchSim, Side};
+    use crate::render::canvas::DrawCmd;
+    use crate::render::{BoardLayout, Canvas};
     use crate::save::AppConfig;
     use crate::tests::{asset_file_if_present, test_gpu};
     use crate::ui::modals::{
         OPTIONS_SLIDER_X, build_modal_buttons, options_layout, options_layout_for,
     };
     use crate::ui::widgets::UiAction;
-    use crate::ui::{GameApp, Screen};
+    use crate::ui::{GameApp, InputMode, Screen};
 
     fn base_ctx(screen: Screen) -> FeedbackContext {
         FeedbackContext {
@@ -890,5 +1133,413 @@ mod tests {
         }
         let fb_sum = app.feedback_output();
         assert!(fb_sum.led_rgb.2 > 200);
+    }
+
+    #[test]
+    fn input_tracker_deadzone_hysteresis_repeat_and_button_edges() {
+        let mut tracker = GamepadInputTracker::default();
+
+        // Radial deadzone ignores 0.40, engages at 0.50, holds down to 0.32, releases below 0.28.
+        let within_deadzone = GamepadRawSnapshot {
+            left_x: 0.40,
+            ..Default::default()
+        };
+        assert!(tracker.update(0.05, within_deadzone).is_empty());
+
+        let engage_right = GamepadRawSnapshot {
+            left_x: 0.50,
+            ..Default::default()
+        };
+        assert_eq!(
+            tracker.update(0.016, engage_right),
+            vec![GamepadEvent::Dir(GamepadDir::Right)]
+        );
+
+        let hold_hysteresis = GamepadRawSnapshot {
+            left_x: 0.32,
+            ..Default::default()
+        };
+        // Below 0.24s initial repeat delay -> no repeat yet, still holding Right.
+        for _ in 0..4 {
+            assert!(tracker.update(0.05, hold_hysteresis).is_empty());
+        }
+        // Cross 0.24s (4*0.05 + 0.05 = 0.25s) -> first repeat fires.
+        assert_eq!(
+            tracker.update(0.05, hold_hysteresis),
+            vec![GamepadEvent::Dir(GamepadDir::Right)]
+        );
+        // Subsequent repeat interval 0.085s (0.04 + 0.045 + residual 0.01s).
+        assert!(tracker.update(0.04, hold_hysteresis).is_empty());
+        assert_eq!(
+            tracker.update(0.04, hold_hysteresis),
+            vec![GamepadEvent::Dir(GamepadDir::Right)]
+        );
+
+        let release_stick = GamepadRawSnapshot {
+            left_x: 0.25,
+            ..Default::default()
+        };
+        assert!(tracker.update(0.016, release_stick).is_empty());
+        assert!(tracker.update(0.05, engage_right) == vec![GamepadEvent::Dir(GamepadDir::Right)]);
+
+        // Direction switch fires immediately and D-Pad overrides opposite/stick; opposite D-Pad cancels.
+        let dpad_override = GamepadRawSnapshot {
+            left_x: 0.90,
+            dpad_up: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            tracker.update(0.016, dpad_override),
+            vec![GamepadEvent::Dir(GamepadDir::Up)]
+        );
+        let dpad_cancel = GamepadRawSnapshot {
+            dpad_up: true,
+            dpad_down: true,
+            ..Default::default()
+        };
+        assert!(tracker.update(0.016, dpad_cancel).is_empty());
+
+        // Button edges + RightTrigger hysteresis (press >= 0.50, stay >= 0.30, release < 0.30).
+        let press_btns = GamepadRawSnapshot {
+            south: true,
+            east: true,
+            west: true,
+            north: true,
+            start: true,
+            right_trigger: 0.55,
+            ..Default::default()
+        };
+        let evs = tracker.update(0.016, press_btns);
+        assert_eq!(
+            evs,
+            vec![
+                GamepadEvent::ButtonDown(GamepadButton::South),
+                GamepadEvent::ButtonDown(GamepadButton::East),
+                GamepadEvent::ButtonDown(GamepadButton::West),
+                GamepadEvent::ButtonDown(GamepadButton::North),
+                GamepadEvent::ButtonDown(GamepadButton::Start),
+                GamepadEvent::ButtonDown(GamepadButton::RightTrigger),
+            ]
+        );
+
+        let hold_rt = GamepadRawSnapshot {
+            south: true,
+            right_trigger: 0.35,
+            ..Default::default()
+        };
+        let evs_rel = tracker.update(0.016, hold_rt);
+        assert_eq!(
+            evs_rel,
+            vec![
+                GamepadEvent::ButtonUp(GamepadButton::East),
+                GamepadEvent::ButtonUp(GamepadButton::West),
+                GamepadEvent::ButtonUp(GamepadButton::North),
+                GamepadEvent::ButtonUp(GamepadButton::Start),
+            ]
+        );
+
+        let release_all = GamepadRawSnapshot {
+            right_trigger: 0.25,
+            ..Default::default()
+        };
+        let evs_rt_up = tracker.update(0.016, release_all);
+        assert_eq!(
+            evs_rt_up,
+            vec![
+                GamepadEvent::ButtonUp(GamepadButton::South),
+                GamepadEvent::ButtonUp(GamepadButton::RightTrigger),
+            ]
+        );
+
+        // Reset clears held state cleanly without emitting release edges.
+        let _ = tracker.update(0.016, press_btns);
+        tracker.reset();
+        assert!(
+            tracker
+                .update(0.016, GamepadRawSnapshot::default())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn gameplay_controller_controls_hold_drag_match_and_handoff() {
+        let Some(path) = asset_file_if_present() else {
+            return;
+        };
+        let bundle = AssetBundle::load_from_path(path).expect("real assets should load");
+        let mut app = GameApp::new(bundle, Some(120), test_gpu()).expect("init app");
+
+        // Build a 4x3 level with a rotatable pipe at (1,1), adjacent movable pipes at (2,1) and (3,1),
+        // and a blocker at (0,0) plus an opening click-to-continue tutorial.
+        let mut tiles = Vec::with_capacity(12);
+        for y in 0..3 {
+            for x in 0..4 {
+                let t = match (x, y) {
+                    (1, 1) => TileDef {
+                        x,
+                        y,
+                        shape: PieceShape::Elbow,
+                        piece_type: PieceType::Pipe,
+                        direction: 0,
+                        is_moveable: false,
+                        can_rotate: true,
+                        is_gate: false,
+                        is_freeze: false,
+                        is_magic: false,
+                        secondary_color: None,
+                    },
+                    (2, 1) => TileDef {
+                        x,
+                        y,
+                        shape: PieceShape::Straight,
+                        piece_type: PieceType::Pipe,
+                        direction: 0,
+                        is_moveable: true,
+                        can_rotate: false,
+                        is_gate: false,
+                        is_freeze: false,
+                        is_magic: false,
+                        secondary_color: None,
+                    },
+                    (3, 1) => TileDef {
+                        x,
+                        y,
+                        shape: PieceShape::Elbow,
+                        piece_type: PieceType::Pipe,
+                        direction: 1,
+                        is_moveable: true,
+                        can_rotate: false,
+                        is_gate: false,
+                        is_freeze: false,
+                        is_magic: false,
+                        secondary_color: None,
+                    },
+                    _ => {
+                        let mut b = TileDef::dummy_blocker();
+                        b.x = x;
+                        b.y = y;
+                        b
+                    }
+                };
+                tiles.push(t);
+            }
+        }
+        let level = LevelDef {
+            index: 1,
+            title: "gp_test".to_string(),
+            description: String::new(),
+            background_id: "NightHills".to_string(),
+            liquid_color: GameColor::Blue,
+            start_delay: 10.0,
+            liquid_speed: 10.0,
+            rotater_color: GameColor::Blue,
+            mover_color: GameColor::Green,
+            stationary_color: GameColor::Orange,
+            gate_color: GameColor::Violet,
+            freeze_color: GameColor::White,
+            magic_color: GameColor::Yellow,
+            par_moves: 3,
+            par_pipes: 3,
+            par_time_ms: 10000,
+            cols: 4,
+            rows: 3,
+            tiles,
+            tutorials: vec![TutorialMsg {
+                tiles: Vec::new(),
+                wait_for_select: None,
+                wait_for_swap: Vec::new(),
+                wait_for_drag: Vec::new(),
+                hold_hilight: false,
+                text: "Tap A".to_string(),
+            }],
+        };
+
+        let mut sim = LevelSim::new(level, Difficulty::Medium);
+        let _ = sim.start_level();
+        assert!(sim.active_tutorial().is_some());
+        app.campaign_sim = Some(sim);
+        app.screen = Screen::Playing;
+
+        // 1. Click-to-continue tutorial advances on South button.
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::South));
+        app.on_gamepad_event(GamepadEvent::ButtonUp(GamepadButton::South));
+        assert_eq!(app.input_mode, InputMode::Gamepad);
+        assert!(
+            app.campaign_sim
+                .as_ref()
+                .is_some_and(|s| s.is_started && s.active_tutorial().is_none())
+        );
+
+        // 2. Dir enters board cursor, moves and clamps cleanly at borders.
+        app.board_cursor = Some((0, 0));
+        app.on_gamepad_event(GamepadEvent::Dir(GamepadDir::Left));
+        assert_eq!(app.board_cursor, Some((0, 0)));
+        app.on_gamepad_event(GamepadEvent::Dir(GamepadDir::Down));
+        app.on_gamepad_event(GamepadEvent::Dir(GamepadDir::Right));
+        assert_eq!(app.board_cursor, Some((1, 1)));
+
+        // 3. South rotates rotatable pipe at (1, 1) and triggers tactile rumble pulse.
+        let dir_before = app.campaign_sim.as_ref().unwrap().tiles[1][1].direction;
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::South));
+        app.on_gamepad_event(GamepadEvent::ButtonUp(GamepadButton::South));
+        app.update(0.01);
+        assert!(app.feedback_output().rumble_high > 0);
+        for _ in 0..10 {
+            app.update(0.05);
+        }
+        assert_eq!(
+            app.campaign_sim.as_ref().unwrap().tiles[1][1].direction,
+            (dir_before + 1) % 4
+        );
+
+        // 4. Tap-select + Dir + Tap-confirm swaps (2,1) and (3,1); East deselects.
+        app.on_gamepad_event(GamepadEvent::Dir(GamepadDir::Right));
+        assert_eq!(app.board_cursor, Some((2, 1)));
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::South));
+        app.on_gamepad_event(GamepadEvent::ButtonUp(GamepadButton::South));
+        assert_eq!(app.campaign_sim.as_ref().unwrap().selected, Some((2, 1)));
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::East));
+        assert_eq!(app.campaign_sim.as_ref().unwrap().selected, None);
+
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::South));
+        app.on_gamepad_event(GamepadEvent::ButtonUp(GamepadButton::South));
+        app.on_gamepad_event(GamepadEvent::Dir(GamepadDir::Right));
+        assert_eq!(app.board_cursor, Some((3, 1)));
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::South));
+        app.on_gamepad_event(GamepadEvent::ButtonUp(GamepadButton::South));
+        for _ in 0..10 {
+            app.update(0.05);
+        }
+        assert_eq!(
+            app.campaign_sim.as_ref().unwrap().tiles[1][2].shape,
+            PieceShape::Elbow
+        );
+        assert_eq!(
+            app.campaign_sim.as_ref().unwrap().tiles[1][3].shape,
+            PieceShape::Straight
+        );
+
+        // 5. Hold South + Dir triggers instant drag-swap back and moves cursor with the piece.
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::South));
+        assert_eq!(app.gamepad_hold_swap, Some((3, 1)));
+        app.on_gamepad_event(GamepadEvent::Dir(GamepadDir::Left));
+        assert_eq!(app.board_cursor, Some((2, 1)));
+        assert!(app.gamepad_hold_swap.is_none());
+        app.on_gamepad_event(GamepadEvent::ButtonUp(GamepadButton::South));
+        for _ in 0..10 {
+            app.update(0.05);
+        }
+        assert_eq!(
+            app.campaign_sim.as_ref().unwrap().tiles[1][2].shape,
+            PieceShape::Straight
+        );
+        assert_eq!(
+            app.campaign_sim.as_ref().unwrap().tiles[1][3].shape,
+            PieceShape::Elbow
+        );
+
+        // 6. Fast-forward on RightTrigger (R2) and Start/East pause-resume.
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::Start));
+        assert_eq!(app.screen, Screen::Paused);
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::East));
+        assert_eq!(app.screen, Screen::Playing);
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::Start));
+        assert_eq!(app.screen, Screen::Paused);
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::Start));
+        assert_eq!(app.screen, Screen::Playing);
+
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::RightTrigger));
+        assert!(app.campaign_sim.as_ref().unwrap().is_accelerated);
+
+        // 7. Rendering in Gamepad mode draws the controller cursor frame and hides mouse cursor;
+        //    micro mouse jitter keeps Gamepad mode while deliberate movement restores Mouse mode.
+        let mut canvas = Canvas::new();
+        canvas.begin_frame(1.0);
+        app.render(&mut canvas);
+        assert!(
+            canvas
+                .cmds
+                .iter()
+                .any(|c| matches!(c, DrawCmd::Shape(sh) if (sh.meta[0] - 4.0).abs() < 0.1)),
+            "expected corner line ticks from gamepad board cursor"
+        );
+        let arrow_tid = app
+            .renderer
+            .bank
+            .cursor(crate::render::CursorKind::Arrow)
+            .unwrap()
+            .0;
+        assert!(
+            !canvas
+                .cmds
+                .iter()
+                .any(|c| matches!(c, DrawCmd::SpriteTex(tid, _) if *tid == arrow_tid)),
+            "software mouse cursor must be hidden while InputMode::Gamepad is active"
+        );
+
+        let (mx, my) = app.mouse_pos;
+        app.on_mouse_move(mx + 0.5, my + 0.5);
+        assert_eq!(app.input_mode, InputMode::Gamepad);
+        app.on_mouse_move(mx + 12.0, my + 12.0);
+        assert_eq!(app.input_mode, InputMode::Mouse);
+
+        // 8. MatchPlaying controller flow: cursor, select/swap, hold-drag, East deselect, Start pause.
+        let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(42);
+        let mut msim = MatchSim::new(0, false, &mut rng);
+        msim.start_level();
+        // Find two horizontally or vertically adjacent movable tiles on the Match board.
+        let (rows, cols) = (msim.level.rows, msim.level.cols);
+        let mut pair = None;
+        for (y, row) in msim.play_tiles.iter().enumerate().take(rows) {
+            for x in 0..cols.saturating_sub(1) {
+                if row[x].is_moveable
+                    && row[x + 1].is_moveable
+                    && !row[x].can_rotate
+                    && !row[x + 1].can_rotate
+                {
+                    pair = Some(((x, y), (x + 1, y)));
+                    break;
+                }
+            }
+            if pair.is_some() {
+                break;
+            }
+        }
+        let (p0, p1) = pair.expect("match board should have adjacent movable tiles");
+        let s0_before = msim.play_tiles[p0.1][p0.0].shape;
+        let s1_before = msim.play_tiles[p1.1][p1.0].shape;
+
+        app.campaign_sim = None;
+        app.match_sim = Some(msim);
+        app.screen = Screen::MatchPlaying;
+        app.board_cursor = Some(p0);
+
+        // Tap-select & East deselect.
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::South));
+        assert_eq!(app.match_sim.as_ref().unwrap().selected, Some(p0));
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::East));
+        assert_eq!(app.match_sim.as_ref().unwrap().selected, None);
+
+        // Hold South + Right drags/swaps p0 with p1.
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::South));
+        app.on_gamepad_event(GamepadEvent::Dir(GamepadDir::Right));
+        app.on_gamepad_event(GamepadEvent::ButtonUp(GamepadButton::South));
+        assert_eq!(app.board_cursor, Some(p1));
+        for _ in 0..10 {
+            app.update(0.05);
+        }
+        assert_eq!(
+            app.match_sim.as_ref().unwrap().play_tiles[p0.1][p0.0].shape,
+            s1_before
+        );
+        assert_eq!(
+            app.match_sim.as_ref().unwrap().play_tiles[p1.1][p1.0].shape,
+            s0_before
+        );
+
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::Start));
+        assert_eq!(app.screen, Screen::Paused);
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::Start));
+        assert_eq!(app.screen, Screen::MatchPlaying);
     }
 }

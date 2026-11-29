@@ -1,16 +1,70 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 ddavef aqualux-rs
 
+use crate::gamepad::{GamepadButton, GamepadDir, GamepadEvent};
 use crate::render::{BoardLayout, CursorKind, Rect};
 use crate::ui::editor::{EditorTool, build_editor_buttons, editor_board_area};
 use crate::ui::hud;
 use crate::ui::modals::{OPTIONS_SLIDER_X, options_layout_for};
 use crate::ui::title::TitleSubmenu;
 use crate::ui::widgets::{ModalState, QuestionId, UiAction};
-use crate::ui::{DragSlider, GameApp, Screen};
+use crate::ui::{DragSlider, GameApp, InputMode, Screen};
+
+fn step_grid_pos(pos: (usize, usize), cols: usize, rows: usize, dir: GamepadDir) -> (usize, usize) {
+    match dir {
+        GamepadDir::Up => (pos.0, pos.1.saturating_sub(1)),
+        GamepadDir::Down => (pos.0, (pos.1 + 1).min(rows.saturating_sub(1))),
+        GamepadDir::Left => (pos.0.saturating_sub(1), pos.1),
+        GamepadDir::Right => ((pos.0 + 1).min(cols.saturating_sub(1)), pos.1),
+    }
+}
+
+fn pick_initial_cursor(
+    cols: usize,
+    rows: usize,
+    hovered: Option<(usize, usize)>,
+    priority: Option<(usize, usize)>,
+    tile_interactive: impl Fn(usize, usize) -> bool,
+) -> (usize, usize) {
+    if let Some((x, y)) = hovered
+        && x < cols
+        && y < rows
+    {
+        return (x, y);
+    }
+    if let Some((x, y)) = priority
+        && x < cols
+        && y < rows
+    {
+        return (x, y);
+    }
+    let center = (cols / 2, rows / 2);
+    let mut best = center;
+    let mut best_dist = usize::MAX;
+    for y in 0..rows {
+        for x in 0..cols {
+            if !tile_interactive(x, y) {
+                continue;
+            }
+            let d = x.abs_diff(center.0) + y.abs_diff(center.1);
+            if d < best_dist {
+                best_dist = d;
+                best = (x, y);
+            }
+        }
+    }
+    best
+}
 
 impl GameApp {
     pub fn on_mouse_move(&mut self, x: f32, y: f32) {
+        if self.input_mode == InputMode::Gamepad {
+            if (x - self.mouse_pos.0).hypot(y - self.mouse_pos.1) < 2.0 {
+                return;
+            }
+            self.input_mode = InputMode::Mouse;
+            self.gamepad_hold_swap = None;
+        }
         self.mouse_pos = (x, y);
         if let Some(sl) = self.dragging_slider {
             let v = ((x - OPTIONS_SLIDER_X) / 120.0).clamp(0.0, 1.0);
@@ -105,6 +159,8 @@ impl GameApp {
     }
 
     pub fn on_mouse_down(&mut self, x: f32, y: f32) {
+        self.input_mode = InputMode::Mouse;
+        self.gamepad_hold_swap = None;
         self.mouse_pos = (x, y);
         if let Some(ModalState::Options { allow_difficulty }) = self.modals.last() {
             let show_cal = self.hdr_available && self.hdr_manual_calibration;
@@ -404,5 +460,273 @@ impl GameApp {
             }
         }
         CursorKind::Arrow
+    }
+
+    pub fn on_gamepad_event(&mut self, event: GamepadEvent) {
+        self.input_mode = InputMode::Gamepad;
+        if !self.modals.is_empty() {
+            if matches!(event, GamepadEvent::ButtonUp(GamepadButton::South)) {
+                self.gamepad_hold_swap = None;
+            }
+            return;
+        }
+        match event {
+            GamepadEvent::ButtonUp(GamepadButton::South) => {
+                self.gamepad_hold_swap = None;
+            }
+            GamepadEvent::ButtonUp(_) => {}
+            _ if self.screen == Screen::Paused => {
+                if matches!(
+                    event,
+                    GamepadEvent::ButtonDown(GamepadButton::Start | GamepadButton::East)
+                ) {
+                    self.trigger_action(UiAction::ResumeGame);
+                }
+            }
+            _ if self.screen == Screen::Playing && !self.is_board_busy() => {
+                self.handle_gamepad_campaign(event);
+            }
+            _ if self.screen == Screen::MatchPlaying && !self.is_board_busy() => {
+                self.handle_gamepad_match(event);
+            }
+            _ => {}
+        }
+    }
+
+    fn ensure_campaign_cursor(&mut self) -> Option<(usize, usize)> {
+        let sim = self.campaign_sim.as_ref()?;
+        let (cols, rows) = (sim.level.cols, sim.level.rows);
+        if cols == 0 || rows == 0 {
+            return None;
+        }
+        if let Some((x, y)) = self.board_cursor
+            && x < cols
+            && y < rows
+        {
+            return Some((x, y));
+        }
+        let priority = sim.active_tutorial().and_then(|t| {
+            t.wait_for_select
+                .or_else(|| t.wait_for_swap.first().copied())
+                .or_else(|| t.wait_for_drag.first().copied())
+        });
+        let pos = pick_initial_cursor(cols, rows, self.hovered_tile, priority, |x, y| {
+            let tile = &sim.tiles[y][x];
+            (tile.is_moveable || tile.can_rotate) && !tile.is_locked_or_active()
+        });
+        self.board_cursor = Some(pos);
+        Some(pos)
+    }
+
+    fn ensure_match_cursor(&mut self) -> Option<(usize, usize)> {
+        let sim = self.match_sim.as_ref()?;
+        let (cols, rows) = (sim.level.cols, sim.level.rows);
+        if cols == 0 || rows == 0 {
+            return None;
+        }
+        if let Some((x, y)) = self.board_cursor
+            && x < cols
+            && y < rows
+        {
+            return Some((x, y));
+        }
+        let pos = pick_initial_cursor(cols, rows, self.hovered_tile, None, |x, y| {
+            let tile = &sim.play_tiles[y][x];
+            (tile.is_moveable || tile.can_rotate) && !tile.is_locked_or_active()
+        });
+        self.board_cursor = Some(pos);
+        Some(pos)
+    }
+
+    fn handle_gamepad_campaign(&mut self, event: GamepadEvent) {
+        match event {
+            GamepadEvent::ButtonDown(GamepadButton::Start) => {
+                if self.can_pause() {
+                    self.gamepad_hold_swap = None;
+                    self.trigger_action(UiAction::PauseGame);
+                }
+            }
+            GamepadEvent::ButtonDown(GamepadButton::West | GamepadButton::RightTrigger) => {
+                if self.campaign_sim.as_ref().is_some_and(|s| {
+                    s.is_started
+                        && !s.finished
+                        && !s.is_accelerated
+                        && s.active_tutorial().is_none()
+                }) {
+                    self.trigger_action(UiAction::FastForward);
+                }
+            }
+            GamepadEvent::ButtonDown(GamepadButton::North) => {
+                if self
+                    .campaign_sim
+                    .as_ref()
+                    .is_some_and(|s| s.active_tutorial().is_some())
+                    && self.hud_anim.skip_clickable()
+                {
+                    self.gamepad_hold_swap = None;
+                    self.trigger_action(UiAction::SkipTutorials);
+                }
+            }
+            GamepadEvent::ButtonDown(GamepadButton::East) => {
+                self.gamepad_hold_swap = None;
+                if let Some(sim) = &mut self.campaign_sim {
+                    sim.selected = None;
+                    sim.select_age = 0.0;
+                }
+            }
+            GamepadEvent::ButtonDown(GamepadButton::South) => {
+                if self
+                    .campaign_sim
+                    .as_ref()
+                    .is_some_and(|s| s.active_tutorial().is_some_and(|t| t.click_to_continue()))
+                {
+                    self.gamepad_hold_swap = None;
+                    if let Some(sim) = &mut self.campaign_sim {
+                        let evs = sim.next_tutorial();
+                        let layout = BoardLayout::compute(
+                            sim.level.cols,
+                            sim.level.rows,
+                            hud::campaign_board_area(),
+                        );
+                        self.handle_sim_events(evs, layout);
+                    }
+                    return;
+                }
+                let Some((cx, cy)) = self.ensure_campaign_cursor() else {
+                    return;
+                };
+                let Some(sim) = &mut self.campaign_sim else {
+                    return;
+                };
+                let layout = BoardLayout::compute(
+                    sim.level.cols,
+                    sim.level.rows,
+                    hud::campaign_board_area(),
+                );
+                let evs = sim.click_tile(cx, cy);
+                self.gamepad_hold_swap = (sim.selected == Some((cx, cy))).then_some((cx, cy));
+                self.handle_sim_events(evs, layout);
+            }
+            GamepadEvent::Dir(dir) => {
+                let interactive = self.campaign_sim.as_ref().is_some_and(|s| {
+                    s.is_ready
+                        && (s.is_started || s.active_tutorial().is_some())
+                        && !s.finished
+                        && !s.active_tutorial().is_some_and(|t| t.click_to_continue())
+                });
+                if !interactive {
+                    return;
+                }
+                let Some((cx, cy)) = self.ensure_campaign_cursor() else {
+                    return;
+                };
+                let Some((cols, rows)) = self
+                    .campaign_sim
+                    .as_ref()
+                    .map(|s| (s.level.cols, s.level.rows))
+                else {
+                    return;
+                };
+                let (nx, ny) = step_grid_pos((cx, cy), cols, rows, dir);
+                if (nx, ny) == (cx, cy) {
+                    return;
+                }
+                if self.gamepad_hold_swap == Some((cx, cy)) {
+                    self.gamepad_hold_swap = None;
+                    if let Some(sim) = &mut self.campaign_sim {
+                        let evs = sim.try_swap_drag((cx, cy), (nx, ny));
+                        if !evs.is_empty() {
+                            self.board_cursor = Some((nx, ny));
+                            let layout =
+                                BoardLayout::compute(cols, rows, hud::campaign_board_area());
+                            self.handle_sim_events(evs, layout);
+                            return;
+                        }
+                    }
+                }
+                self.board_cursor = Some((nx, ny));
+                if self
+                    .campaign_sim
+                    .as_ref()
+                    .is_some_and(|s| s.tiles[ny][nx].is_moveable && !s.tiles[ny][nx].is_acting())
+                {
+                    self.audio.play_sfx("ClickOneSound");
+                }
+            }
+            GamepadEvent::ButtonUp(_) => {}
+        }
+    }
+
+    fn handle_gamepad_match(&mut self, event: GamepadEvent) {
+        match event {
+            GamepadEvent::ButtonDown(GamepadButton::Start) => {
+                if self.can_pause() {
+                    self.gamepad_hold_swap = None;
+                    self.trigger_action(UiAction::PauseGame);
+                }
+            }
+            GamepadEvent::ButtonDown(GamepadButton::East) => {
+                self.gamepad_hold_swap = None;
+                if let Some(sim) = &mut self.match_sim {
+                    sim.selected = None;
+                    sim.select_age = 0.0;
+                }
+            }
+            GamepadEvent::ButtonDown(GamepadButton::South) => {
+                let Some((cx, cy)) = self.ensure_match_cursor() else {
+                    return;
+                };
+                let Some(sim) = &mut self.match_sim else {
+                    return;
+                };
+                let layout =
+                    BoardLayout::compute(sim.level.cols, sim.level.rows, hud::match_play_area());
+                let evs = sim.click_tile(cx, cy);
+                self.gamepad_hold_swap = (sim.selected == Some((cx, cy))).then_some((cx, cy));
+                self.handle_sim_events(evs, layout);
+            }
+            GamepadEvent::Dir(dir) => {
+                let interactive = self
+                    .match_sim
+                    .as_ref()
+                    .is_some_and(|s| s.is_ready && s.is_started && !s.finished);
+                if !interactive {
+                    return;
+                }
+                let Some((cx, cy)) = self.ensure_match_cursor() else {
+                    return;
+                };
+                let Some((cols, rows)) = self
+                    .match_sim
+                    .as_ref()
+                    .map(|s| (s.level.cols, s.level.rows))
+                else {
+                    return;
+                };
+                let (nx, ny) = step_grid_pos((cx, cy), cols, rows, dir);
+                if (nx, ny) == (cx, cy) {
+                    return;
+                }
+                if self.gamepad_hold_swap == Some((cx, cy)) {
+                    self.gamepad_hold_swap = None;
+                    if let Some(sim) = &mut self.match_sim {
+                        let evs = sim.try_swap_drag((cx, cy), (nx, ny));
+                        if !evs.is_empty() {
+                            self.board_cursor = Some((nx, ny));
+                            let layout = BoardLayout::compute(cols, rows, hud::match_play_area());
+                            self.handle_sim_events(evs, layout);
+                            return;
+                        }
+                    }
+                }
+                self.board_cursor = Some((nx, ny));
+                if self.match_sim.as_ref().is_some_and(|s| {
+                    s.play_tiles[ny][nx].is_moveable && !s.play_tiles[ny][nx].is_acting()
+                }) {
+                    self.audio.play_sfx("ClickOneSound");
+                }
+            }
+            GamepadEvent::ButtonDown(_) | GamepadEvent::ButtonUp(_) => {}
+        }
     }
 }

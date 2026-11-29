@@ -56,6 +56,13 @@ pub enum Screen {
     Champion,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InputMode {
+    #[default]
+    Mouse,
+    Gamepad,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum PlayMode {
     #[default]
@@ -169,6 +176,9 @@ pub struct GameApp {
     pub(crate) dragging_slider: Option<DragSlider>,
     pub(crate) hovered_button_id: Option<&'static str>,
     pub(crate) hovered_tile: Option<(usize, usize)>,
+    pub(crate) input_mode: InputMode,
+    pub(crate) board_cursor: Option<(usize, usize)>,
+    pub(crate) gamepad_hold_swap: Option<(usize, usize)>,
     pub time: f32,
     pub blurbs: Vec<ScoreBlurbFx>,
     pub leaks: Vec<LeakEmitter>,
@@ -279,6 +289,9 @@ impl GameApp {
             dragging_slider: None,
             hovered_button_id: None,
             hovered_tile: None,
+            input_mode: InputMode::Mouse,
+            board_cursor: None,
+            gamepad_hold_swap: None,
             time: 0.0,
             blurbs: Vec::new(),
             leaks: Vec::new(),
@@ -313,6 +326,7 @@ impl GameApp {
         self.window_focused = focused;
         self.audio.set_window_focused(focused);
         if !focused {
+            self.gamepad_hold_swap = None;
             self.feedback.on_focus_lost();
         }
     }

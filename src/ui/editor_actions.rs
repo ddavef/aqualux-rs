@@ -630,6 +630,8 @@ impl GameApp {
     }
 
     pub fn on_right_click(&mut self, x: f32, y: f32) {
+        self.input_mode = crate::ui::InputMode::Mouse;
+        self.gamepad_hold_swap = None;
         if self.screen != Screen::Editor || !self.modals.is_empty() {
             return;
         }

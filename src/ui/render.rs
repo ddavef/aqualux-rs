@@ -1,13 +1,59 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 ddavef aqualux-rs
 
+use crate::game::Tile;
 use crate::render::{
-    BoardAnim, BoardLayout, Canvas, draw_cursor, draw_fireworks, draw_score_blurbs,
+    BoardAnim, BoardLayout, Canvas, Rect, draw_cursor, draw_fireworks, draw_score_blurbs,
 };
 use crate::ui::champion::{build_champion_buttons, render_champion_screen};
 use crate::ui::summary::{build_summary_buttons, render_summary_screen};
 use crate::ui::widgets::UiButton;
-use crate::ui::{GameApp, PlayMode, Screen, custom_hub, editor, hud, modals, splash, title};
+use crate::ui::{
+    GameApp, InputMode, PlayMode, Screen, custom_hub, editor, hud, modals, splash, title,
+};
+
+#[allow(clippy::too_many_arguments)]
+fn draw_gamepad_board_cursor(
+    canvas: &mut Canvas,
+    layout: BoardLayout,
+    pos: (usize, usize),
+    selected: Option<(usize, usize)>,
+    hold_swap: Option<(usize, usize)>,
+    tile: &Tile,
+    time: f32,
+) {
+    let (cx, cy) = layout.tile_center(pos.0, pos.1);
+    let pulse = 0.5 + 0.5 * (time * 6.0).sin();
+    let half = layout.tile_px * 0.5 + 1.5 + pulse * 1.5;
+    let rect = Rect::new(cx - half, cy - half, half * 2.0, half * 2.0);
+    let radius = (layout.tile_px * 0.14).clamp(6.0, 14.0);
+    let col = if hold_swap == Some(pos) || selected == Some(pos) {
+        (0xFF, 0xE6, 0x60, 248)
+    } else if tile.can_rotate && !tile.is_locked_or_active() {
+        (0x5C, 0xF0, 0xFF, 245)
+    } else if tile.is_moveable && !tile.is_locked_or_active() {
+        (0xEC, 0xFC, 0xFF, 248)
+    } else {
+        (0xB0, 0xC8, 0xDC, 175)
+    };
+    canvas.draw_rounded_rect(rect, radius, (0, 0, 0, 0), Some((8, 20, 48, 215, 5.0)));
+    canvas.draw_rounded_rect(
+        rect,
+        radius,
+        (0, 0, 0, 0),
+        Some((col.0, col.1, col.2, col.3, 2.5)),
+    );
+
+    let pad = half + 3.0;
+    let tick = (layout.tile_px * 0.16).clamp(7.0, 14.0);
+    let thick = 2.4;
+    for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let x0 = cx + sx * pad;
+        let y0 = cy + sy * pad;
+        canvas.draw_line(x0, y0, x0 - sx * tick, y0, thick, col);
+        canvas.draw_line(x0, y0, x0, y0 - sy * tick, thick, col);
+    }
+}
 
 impl GameApp {
     pub(crate) fn current_buttons(&self) -> Vec<UiButton> {
@@ -65,7 +111,7 @@ impl GameApp {
     pub fn render(&mut self, canvas: &mut Canvas) {
         if self.screen == Screen::Splash {
             splash::render_splash(canvas, &self.renderer.bank, self.splash_age);
-            if self.cursor_in_window {
+            if self.cursor_in_window && self.input_mode == InputMode::Mouse {
                 draw_cursor(
                     canvas,
                     &self.renderer.bank,
@@ -234,7 +280,7 @@ impl GameApp {
         if let Some(sa) = self.splash_overlay_age {
             splash::render_splash_overlay(canvas, &self.renderer.bank, sa);
         }
-        if self.cursor_in_window {
+        if self.cursor_in_window && self.input_mode == InputMode::Mouse {
             draw_cursor(
                 canvas,
                 &self.renderer.bank,
@@ -269,17 +315,25 @@ impl GameApp {
         };
         let layout =
             BoardLayout::compute(sim.level.cols, sim.level.rows, hud::campaign_board_area());
-        let hover = if self.modals.is_empty()
+        let board_interactive = self.modals.is_empty()
             && !paused
             && self.screen != Screen::Summary
             && !self.is_board_busy()
             && sim.is_ready
             && (sim.is_started || sim.active_tutorial().is_some())
-            && !sim.active_tutorial().is_some_and(|t| t.click_to_continue())
-        {
-            layout.hit_test(self.mouse_pos.0, self.mouse_pos.1)
+            && !sim.active_tutorial().is_some_and(|t| t.click_to_continue());
+        let gp_pos = if board_interactive && self.input_mode == InputMode::Gamepad {
+            self.board_cursor
+                .filter(|&(x, y)| x < sim.level.cols && y < sim.level.rows)
         } else {
             None
+        };
+        let hover = if !board_interactive {
+            None
+        } else if self.input_mode == InputMode::Gamepad {
+            gp_pos
+        } else {
+            layout.hit_test(self.mouse_pos.0, self.mouse_pos.1)
         };
         let swap_elig = sim
             .selected
@@ -304,6 +358,17 @@ impl GameApp {
                 board_anim,
                 self.board_age,
             );
+            if let Some((cx, cy)) = gp_pos {
+                draw_gamepad_board_cursor(
+                    canvas,
+                    layout,
+                    (cx, cy),
+                    sim.selected,
+                    self.gamepad_hold_swap,
+                    &sim.tiles[cy][cx],
+                    self.time,
+                );
+            }
         }
         if self.hud_anim.overlay_alpha > 0.004
             || (!paused && self.screen != Screen::Summary && sim.active_tutorial().is_some())
@@ -346,15 +411,23 @@ impl GameApp {
         };
         let play_layout =
             BoardLayout::compute(sim.level.cols, sim.level.rows, hud::match_play_area());
-        let hover = if self.modals.is_empty()
+        let board_interactive = self.modals.is_empty()
             && !paused
             && !self.is_board_busy()
             && sim.is_ready
-            && sim.is_started
-        {
-            play_layout.hit_test(self.mouse_pos.0, self.mouse_pos.1)
+            && sim.is_started;
+        let gp_pos = if board_interactive && self.input_mode == InputMode::Gamepad {
+            self.board_cursor
+                .filter(|&(x, y)| x < sim.level.cols && y < sim.level.rows)
         } else {
             None
+        };
+        let hover = if !board_interactive {
+            None
+        } else if self.input_mode == InputMode::Gamepad {
+            gp_pos
+        } else {
+            play_layout.hit_test(self.mouse_pos.0, self.mouse_pos.1)
         };
         let swap_elig = sim
             .selected
@@ -378,6 +451,17 @@ impl GameApp {
             board_anim,
             self.board_age,
         );
+        if let Some((cx, cy)) = gp_pos {
+            draw_gamepad_board_cursor(
+                canvas,
+                play_layout,
+                (cx, cy),
+                sim.selected,
+                self.gamepad_hold_swap,
+                &sim.play_tiles[cy][cx],
+                self.time,
+            );
+        }
 
         if !paused && preview_alpha > 0.004 {
             let goal_layout =

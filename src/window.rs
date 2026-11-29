@@ -93,6 +93,7 @@ struct Runner {
     modifiers: ModifiersState,
     cursor_phys: (f64, f64),
     win_size: (u32, u32),
+    window_focused: bool,
     gamepad: Option<SdlGamepadHost>,
 }
 
@@ -343,12 +344,14 @@ impl ApplicationHandler for Runner {
                 event_loop.exit();
             }
             WindowEvent::Focused(focused) => {
+                self.window_focused = focused;
                 app.set_window_focused(focused);
                 if focused {
                     self.sync_hdr_surface(false);
                 } else {
                     let fb = app.feedback_output();
                     if let Some(gp) = &mut self.gamepad {
+                        gp.reset_input();
                         gp.stop_all_rumble();
                         gp.apply_feedback(0.05, fb);
                     }
@@ -460,8 +463,13 @@ impl ApplicationHandler for Runner {
                 let now = Instant::now();
                 let dt = now.duration_since(self.last_frame).as_secs_f32();
                 self.last_frame = now;
-                if let Some(gp) = &mut self.gamepad {
-                    gp.poll_events();
+                let gp_events = self
+                    .gamepad
+                    .as_mut()
+                    .map(|gp| gp.poll_input(dt, self.window_focused))
+                    .unwrap_or_default();
+                for ev in gp_events {
+                    app.on_gamepad_event(ev);
                 }
                 app.update(dt);
                 let fb = app.feedback_output();
@@ -552,6 +560,7 @@ pub fn run_window(
         modifiers: ModifiersState::empty(),
         cursor_phys: (400.0, 300.0),
         win_size: (960, 720),
+        window_focused: true,
         gamepad: SdlGamepadHost::try_init(),
     };
     event_loop
