@@ -5,6 +5,7 @@ use crate::render::easing::{back_out, quad_out};
 use crate::render::{
     Canvas, FontFamily, FontSet, Rect, StarField, TexBank, TextAlign, TextOutline,
 };
+use crate::ui::nav::{UiFocusRender, draw_gamepad_ui_focus};
 use crate::ui::widgets::{ScoreRoller, UiAction, UiButton, draw_text_button};
 use rand::RngExt;
 
@@ -76,12 +77,25 @@ pub fn build_champion_buttons(champ: &ChampionState) -> Vec<UiButton> {
     out
 }
 
+#[cfg(test)]
 pub fn render_champion_screen(
     canvas: &mut Canvas,
     bank: &TexBank,
     fonts: &FontSet,
     champ: &ChampionState,
     mouse_pos: (f32, f32),
+) {
+    render_champion_screen_with_focus(canvas, bank, fonts, champ, mouse_pos, None, 0.0);
+}
+
+pub(crate) fn render_champion_screen_with_focus(
+    canvas: &mut Canvas,
+    bank: &TexBank,
+    fonts: &FontSet,
+    champ: &ChampionState,
+    mouse_pos: (f32, f32),
+    gamepad_focus: Option<UiFocusRender>,
+    time: f32,
 ) {
     let hide_a = champ
         .hiding
@@ -297,6 +311,9 @@ pub fn render_champion_screen(
 
     let allow_hov = champ.hiding.is_none();
     if champ.age >= 8.0 {
+        if let Some(focus) = gamepad_focus {
+            draw_gamepad_ui_focus(canvas, focus, time);
+        }
         let ma = quad_out(((champ.age - 8.0) / 2.0).clamp(0.0, 1.0)) * hide_a;
         draw_text_button(
             canvas,

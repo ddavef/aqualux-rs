@@ -1,58 +1,285 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 ddavef aqualux-rs
 
-use crate::game::Tile;
+use crate::game::{GameColor, Tile};
+use crate::render::board_underlay::tile_xform;
+use crate::render::easing::{back_out, quad_out, strong_in};
 use crate::render::{
     BoardAnim, BoardLayout, Canvas, Rect, draw_cursor, draw_fireworks, draw_score_blurbs,
 };
-use crate::ui::champion::{build_champion_buttons, render_champion_screen};
-use crate::ui::summary::{build_summary_buttons, render_summary_screen};
+use crate::ui::champion::{
+    ChampionState, build_champion_buttons, render_champion_screen_with_focus,
+};
+use crate::ui::nav::{BoardCursorMode, UiFocusRender, UiFocusStyle, UiNavContext};
+use crate::ui::summary::{SummaryState, build_summary_buttons, render_summary_screen_with_focus};
 use crate::ui::widgets::UiButton;
 use crate::ui::{
     EditorGamepadZone, GameApp, InputMode, PlayMode, Screen, custom_hub, editor, hud, modals, nav,
     splash, title,
 };
 
-#[allow(clippy::too_many_arguments)]
-fn draw_gamepad_board_cursor(
-    canvas: &mut Canvas,
-    layout: BoardLayout,
-    pos: (usize, usize),
-    selected: Option<(usize, usize)>,
-    hold_swap: Option<(usize, usize)>,
-    tile: &Tile,
-    time: f32,
-) {
-    let (cx, cy) = layout.tile_center(pos.0, pos.1);
-    let pulse = 0.5 + 0.5 * (time * 6.0).sin();
-    let half = layout.tile_px * 0.5 + 1.5 + pulse * 1.5;
-    let rect = Rect::new(cx - half, cy - half, half * 2.0, half * 2.0);
-    let radius = (layout.tile_px * 0.14).clamp(6.0, 14.0);
-    let col = if hold_swap == Some(pos) || selected == Some(pos) {
-        (0xFF, 0xE6, 0x60, 248)
-    } else if tile.can_rotate && !tile.is_locked_or_active() {
-        (0x5C, 0xF0, 0xFF, 245)
-    } else if tile.is_moveable && !tile.is_locked_or_active() {
-        (0xEC, 0xFC, 0xFF, 248)
-    } else {
-        (0xB0, 0xC8, 0xDC, 175)
-    };
-    canvas.draw_rounded_rect(rect, radius, (0, 0, 0, 0), Some((8, 20, 48, 215, 5.0)));
-    canvas.draw_rounded_rect(
-        rect,
-        radius,
-        (0, 0, 0, 0),
-        Some((col.0, col.1, col.2, col.3, 2.5)),
-    );
+impl GameApp {
+    fn gamepad_modal_focus(&self) -> Option<UiFocusRender> {
+        if self.input_mode != InputMode::Gamepad || self.modals.is_empty() {
+            return None;
+        }
+        let focus = self.ui_focus.as_ref()?;
+        if !matches!(focus.context, UiNavContext::Modal { .. }) {
+            return None;
+        }
+        Some(UiFocusRender {
+            rect: focus.display_rect,
+            style: focus.style,
+            alpha: 1.0,
+            scale: 1.0,
+            settle: focus.settle,
+        })
+    }
 
-    let pad = half + 3.0;
-    let tick = (layout.tile_px * 0.16).clamp(7.0, 14.0);
-    let thick = 2.4;
-    for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-        let x0 = cx + sx * pad;
-        let y0 = cy + sy * pad;
-        canvas.draw_line(x0, y0, x0 - sx * tick, y0, thick, col);
-        canvas.draw_line(x0, y0, x0, y0 - sy * tick, thick, col);
+    fn gamepad_title_focus(&self) -> Option<UiFocusRender> {
+        if self.input_mode != InputMode::Gamepad || !self.modals.is_empty() {
+            return None;
+        }
+        if self.title_hiding.is_none()
+            && let Some(focus) = &self.ui_focus
+            && matches!(focus.context, UiNavContext::Title(_))
+        {
+            return Some(UiFocusRender {
+                rect: focus.display_rect,
+                style: focus.style,
+                alpha: 1.0,
+                scale: 1.0,
+                settle: focus.settle,
+            });
+        }
+        let last_btn_id = self
+            .last_floating_focus
+            .filter(|(scr, _, _)| *scr == Screen::Title)
+            .map(|(_, id, _)| id);
+        title::title_button_visual_pose(
+            self.title_submenu,
+            &self.save,
+            &self.renderer.fonts,
+            self.title_age,
+            self.title_menu_anim,
+            self.title_wait_profile_latched,
+            self.title_hiding.as_ref().map(|h| h.0),
+            last_btn_id,
+        )
+        .map(|(rect, alpha, scale)| UiFocusRender {
+            rect,
+            style: UiFocusStyle::FloatingText,
+            alpha,
+            scale,
+            settle: 0.0,
+        })
+    }
+
+    fn gamepad_pause_focus(&self) -> Option<UiFocusRender> {
+        if self.input_mode != InputMode::Gamepad || !self.modals.is_empty() {
+            return None;
+        }
+        let focus = self.ui_focus.as_ref()?;
+        if focus.context != UiNavContext::Paused {
+            return None;
+        }
+        let scale = 0.88 + 0.12 * back_out((self.pause_elapsed / 0.35).clamp(0.0, 1.0));
+        Some(UiFocusRender {
+            rect: focus.display_rect,
+            style: focus.style,
+            alpha: 1.0,
+            scale,
+            settle: focus.settle,
+        })
+    }
+
+    fn gamepad_summary_focus(&self, sum: &SummaryState) -> Option<UiFocusRender> {
+        if self.input_mode != InputMode::Gamepad || !self.modals.is_empty() {
+            return None;
+        }
+        if sum.age < 2.9 {
+            return None;
+        }
+        let fade_late = sum
+            .hiding
+            .map(|(h, _)| 1.0 - quad_out(((h - 0.5) / 1.5).clamp(0.0, 1.0)))
+            .unwrap_or(1.0);
+        let ba = strong_in(((sum.age - 2.9) / 0.8).clamp(0.0, 1.0)) * fade_late;
+        if sum.hiding.is_some() {
+            let rect = self
+                .last_floating_focus
+                .filter(|(scr, _, _)| *scr == Screen::Summary)
+                .map(|(_, _, r)| r)
+                .unwrap_or_else(|| Rect::new(255.0, 494.0, 320.0, 38.0));
+            return Some(UiFocusRender {
+                rect,
+                style: UiFocusStyle::FloatingText,
+                alpha: ba,
+                scale: 1.0,
+                settle: 0.0,
+            });
+        }
+        if let Some(focus) = &self.ui_focus
+            && focus.context == UiNavContext::Summary
+        {
+            return Some(UiFocusRender {
+                rect: focus.display_rect,
+                style: focus.style,
+                alpha: ba,
+                scale: 1.0,
+                settle: focus.settle,
+            });
+        }
+        let u = ((sum.age - 2.9) / 0.65).clamp(0.0, 1.0);
+        Some(UiFocusRender {
+            rect: Rect::new(255.0, 494.0, 320.0, 38.0),
+            style: UiFocusStyle::FloatingText,
+            alpha: ba,
+            scale: 0.86 + 0.14 * back_out(u),
+            settle: (1.0 - u) * 0.5,
+        })
+    }
+
+    fn gamepad_champion_focus(&self, ch: &ChampionState) -> Option<UiFocusRender> {
+        if self.input_mode != InputMode::Gamepad || !self.modals.is_empty() {
+            return None;
+        }
+        let hide_a = ch
+            .hiding
+            .map(|(h, _)| 1.0 - quad_out(h.clamp(0.0, 1.0)))
+            .unwrap_or(1.0);
+        if ch.hiding.is_some() {
+            let (id, rect) = self
+                .last_floating_focus
+                .filter(|(scr, _, _)| *scr == Screen::Champion)
+                .map(|(_, id, r)| (id, r))
+                .unwrap_or(("ch_menu", Rect::new(220.0, 526.0, 230.0, 40.0)));
+            let start_t = if id == "ch_quit" { 8.3 } else { 8.0 };
+            if ch.age < start_t {
+                return None;
+            }
+            let alpha = quad_out(((ch.age - start_t) / 2.0).clamp(0.0, 1.0)) * hide_a;
+            return Some(UiFocusRender {
+                rect,
+                style: UiFocusStyle::FloatingText,
+                alpha,
+                scale: 1.0,
+                settle: 0.0,
+            });
+        }
+        let focus = self.ui_focus.as_ref()?;
+        if focus.context != UiNavContext::Champion {
+            return None;
+        }
+        let start_t = if focus.id == "ch_quit" { 8.3 } else { 8.0 };
+        let alpha = quad_out(((ch.age - start_t) / 2.0).clamp(0.0, 1.0)) * hide_a;
+        Some(UiFocusRender {
+            rect: focus.display_rect,
+            style: focus.style,
+            alpha,
+            scale: 1.0,
+            settle: focus.settle,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_sim_board_cursor(
+        &self,
+        canvas: &mut Canvas,
+        tiles: &[Vec<Tile>],
+        layout: BoardLayout,
+        liquid_color: GameColor,
+        selected: Option<(usize, usize)>,
+        board_anim: BoardAnim,
+        board_interactive: bool,
+        allow_popin: bool,
+    ) {
+        if self.input_mode != InputMode::Gamepad || !self.modals.is_empty() {
+            return;
+        }
+        let Some((gx, gy)) = self.board_cursor else {
+            return;
+        };
+        let Some(tile) = tiles.get(gy).and_then(|row| row.get(gx)) else {
+            return;
+        };
+        let cols = tiles.first().map(|r| r.len()).unwrap_or(0);
+        let mode = if self.gamepad_hold_swap == Some((gx, gy)) || selected == Some((gx, gy)) {
+            BoardCursorMode::Holding
+        } else if tile.can_rotate && !tile.is_locked_or_active() {
+            BoardCursorMode::Rotatable(liquid_color)
+        } else if tile.is_moveable && !tile.is_locked_or_active() {
+            BoardCursorMode::Movable(liquid_color)
+        } else {
+            BoardCursorMode::Locked
+        };
+
+        match board_anim {
+            BoardAnim::HideDrop { elapsed, .. } => {
+                let alpha = 1.0 - quad_out((elapsed / 0.22).clamp(0.0, 1.0));
+                if alpha <= 0.004 {
+                    return;
+                }
+                let (fx, fy) = self
+                    .board_cursor_visual
+                    .map(|v| (v.grid_x, v.grid_y))
+                    .unwrap_or((gx as f32, gy as f32));
+                let cx = layout.origin_x + (fx + 0.5) * layout.tile_px;
+                let cy = layout.origin_y + (fy + 0.5) * layout.tile_px;
+                nav::draw_aqualux_board_cursor(
+                    canvas,
+                    cx,
+                    cy,
+                    layout.tile_px,
+                    mode,
+                    alpha,
+                    1.0,
+                    0.0,
+                    self.time,
+                );
+            }
+            BoardAnim::PopIn { .. } if allow_popin => {
+                let (tx, ty, tpx, alpha, _) =
+                    tile_xform(tile, 0, cols, 0.0, layout, false, board_anim);
+                if alpha <= 0.01 || tpx <= 1.0 {
+                    return;
+                }
+                let scale = (tpx / layout.tile_px).max(0.01);
+                nav::draw_aqualux_board_cursor(
+                    canvas,
+                    tx,
+                    ty,
+                    layout.tile_px,
+                    mode,
+                    alpha,
+                    scale,
+                    0.0,
+                    self.time,
+                );
+            }
+            BoardAnim::Active if board_interactive => {
+                let (fx, fy, settle, appear_age) = self
+                    .board_cursor_visual
+                    .map(|v| (v.grid_x, v.grid_y, v.settle, v.appear_age))
+                    .unwrap_or((gx as f32, gy as f32, 0.0, 1.0));
+                let cx = layout.origin_x + (fx + 0.5) * layout.tile_px;
+                let cy = layout.origin_y + (fy + 0.5) * layout.tile_px;
+                let appear_scale = 0.72 + 0.28 * back_out((appear_age / 0.24).clamp(0.0, 1.0));
+                let appear_alpha = quad_out((appear_age / 0.18).clamp(0.0, 1.0));
+                nav::draw_aqualux_board_cursor(
+                    canvas,
+                    cx,
+                    cy,
+                    layout.tile_px,
+                    mode,
+                    appear_alpha,
+                    appear_scale,
+                    settle,
+                    self.time,
+                );
+            }
+            _ => {}
+        }
     }
 }
 
@@ -139,6 +366,15 @@ impl GameApp {
         };
 
         if self.screen == Screen::Title {
+            let title_focus = self.gamepad_title_focus();
+            let title_ui_mouse = if self.input_mode == InputMode::Gamepad && self.modals.is_empty()
+            {
+                title_focus
+                    .map(|f| (f.rect.x + f.rect.w * 0.5, f.rect.y + f.rect.h * 0.5))
+                    .unwrap_or(bg_ui_mouse_pos)
+            } else {
+                bg_ui_mouse_pos
+            };
             title::render_title_screen(
                 canvas,
                 &self.assets,
@@ -154,15 +390,20 @@ impl GameApp {
                 self.title_wait_profile_latched,
                 self.title_hiding.as_ref().map(|h| h.0),
                 !self.modals.is_empty(),
-                bg_ui_mouse_pos,
+                title_ui_mouse,
+                title_focus,
+                self.time,
             );
             if let Some(ch) = &self.champion_state {
-                render_champion_screen(
+                let ch_focus = self.gamepad_champion_focus(ch);
+                render_champion_screen_with_focus(
                     canvas,
                     &self.renderer.bank,
                     &self.renderer.fonts,
                     ch,
                     bg_ui_mouse_pos,
+                    ch_focus,
+                    self.time,
                 );
             }
         } else if self.screen == Screen::CustomHub {
@@ -180,19 +421,25 @@ impl GameApp {
             self.renderer
                 .draw_background(canvas, &self.assets, &self.bg_anim);
             if let Some(ed) = &self.editor {
-                let (editor_ui_mouse, gamepad_cell) =
+                let (editor_ui_mouse, gamepad_cell, gamepad_vis) =
                     if self.input_mode == InputMode::Gamepad && self.modals.is_empty() {
                         if self.editor_gamepad_zone == EditorGamepadZone::Canvas {
                             let cell = self
                                 .editor_cursor
                                 .filter(|&(x, y)| x < ed.draft.cols && y < ed.draft.rows)
                                 .or(Some((ed.draft.cols / 2, ed.draft.rows / 2)));
-                            ((-999.0, -999.0), cell)
+                            let vis = self.editor_cursor_visual.map(|v| {
+                                let asc =
+                                    0.72 + 0.28 * back_out((v.appear_age / 0.24).clamp(0.0, 1.0));
+                                let aa = quad_out((v.appear_age / 0.18).clamp(0.0, 1.0));
+                                (v.grid_x, v.grid_y, aa, asc, v.settle)
+                            });
+                            ((-999.0, -999.0), cell, vis)
                         } else {
-                            (bg_ui_mouse_pos, None)
+                            (bg_ui_mouse_pos, None, None)
                         }
                     } else {
-                        (self.mouse_pos, None)
+                        (self.mouse_pos, None, None)
                     };
                 editor::render_editor(
                     canvas,
@@ -203,6 +450,7 @@ impl GameApp {
                     editor_ui_mouse,
                     !self.modals.is_empty(),
                     gamepad_cell,
+                    gamepad_vis,
                     self.gamepad_editor_painting,
                 );
             }
@@ -210,12 +458,15 @@ impl GameApp {
             self.renderer
                 .draw_background(canvas, &self.assets, &self.bg_anim);
             if let Some(ch) = &self.champion_state {
-                render_champion_screen(
+                let ch_focus = self.gamepad_champion_focus(ch);
+                render_champion_screen_with_focus(
                     canvas,
                     &self.renderer.bank,
                     &self.renderer.fonts,
                     ch,
                     bg_ui_mouse_pos,
+                    ch_focus,
+                    self.time,
                 );
             }
         } else {
@@ -242,12 +493,15 @@ impl GameApp {
                 } else {
                     (-999.0, -999.0)
                 };
-                modals::render_pause_menu(
+                let pause_focus = self.gamepad_pause_focus();
+                modals::render_pause_menu_with_focus(
                     canvas,
                     &self.renderer.fonts,
                     exit_label,
                     pause_mouse,
                     self.pause_elapsed,
+                    pause_focus,
+                    self.time,
                 );
             } else if self.screen == Screen::Summary
                 && let Some(sum) = &self.summary_state
@@ -257,12 +511,15 @@ impl GameApp {
                     .map(|(h, _)| 1.0 - crate::render::easing::quad_out(h.clamp(0.0, 1.0)))
                     .unwrap_or(1.0);
                 draw_fireworks(canvas, &self.renderer.bank, &self.fireworks, fw_alpha);
-                render_summary_screen(
+                let sum_focus = self.gamepad_summary_focus(sum);
+                render_summary_screen_with_focus(
                     canvas,
                     &self.renderer.bank,
                     &self.renderer.fonts,
                     sum,
                     bg_ui_mouse_pos,
+                    sum_focus,
+                    self.time,
                 );
             }
         }
@@ -291,7 +548,8 @@ impl GameApp {
                 .unwrap_or(self.save.config.fullscreen);
             let hdr_chk =
                 self.hdr_available && self.options_pending_hdr.unwrap_or(self.save.config.hdr);
-            modals::render_modal_stack(
+            let modal_focus = self.gamepad_modal_focus();
+            modals::render_modal_stack_with_focus(
                 canvas,
                 &self.assets,
                 &self.renderer.bank,
@@ -306,18 +564,26 @@ impl GameApp {
                 self.hdr_manual_calibration,
                 self.time,
                 ui_mouse_pos,
+                modal_focus,
             );
         }
-        let modal_ready =
-            self.modals.is_empty() || self.modal_ages.last().copied().unwrap_or(1.0) >= 0.2;
         if self.input_mode == InputMode::Gamepad
-            && modal_ready
+            && self.modals.is_empty()
             && let Some(focus) = &self.ui_focus
+            && matches!(
+                focus.context,
+                UiNavContext::CustomHub | UiNavContext::EditorUi
+            )
         {
             nav::draw_gamepad_ui_focus(
                 canvas,
-                focus.rect,
-                matches!(focus.target, nav::UiNavTarget::Slider(_)),
+                UiFocusRender {
+                    rect: focus.display_rect,
+                    style: focus.style,
+                    alpha: 1.0,
+                    scale: 1.0,
+                    settle: focus.settle,
+                },
                 self.time,
             );
         }
@@ -402,17 +668,20 @@ impl GameApp {
                 board_anim,
                 self.board_age,
             );
-            if let Some((cx, cy)) = gp_pos {
-                draw_gamepad_board_cursor(
-                    canvas,
-                    layout,
-                    (cx, cy),
-                    sim.selected,
-                    self.gamepad_hold_swap,
-                    &sim.tiles[cy][cx],
-                    self.time,
-                );
-            }
+            let allow_popin = !paused
+                && self.screen != Screen::Summary
+                && !sim.finished
+                && !sim.active_tutorial().is_some_and(|t| t.click_to_continue());
+            self.draw_sim_board_cursor(
+                canvas,
+                &sim.tiles,
+                layout,
+                sim.level.liquid_color,
+                sim.selected,
+                board_anim,
+                board_interactive,
+                allow_popin,
+            );
         }
         if self.hud_anim.overlay_alpha > 0.004
             || (!paused && self.screen != Screen::Summary && sim.active_tutorial().is_some())
@@ -495,17 +764,16 @@ impl GameApp {
             board_anim,
             self.board_age,
         );
-        if let Some((cx, cy)) = gp_pos {
-            draw_gamepad_board_cursor(
-                canvas,
-                play_layout,
-                (cx, cy),
-                sim.selected,
-                self.gamepad_hold_swap,
-                &sim.play_tiles[cy][cx],
-                self.time,
-            );
-        }
+        self.draw_sim_board_cursor(
+            canvas,
+            &sim.play_tiles,
+            play_layout,
+            sim.level.liquid_color,
+            sim.selected,
+            board_anim,
+            board_interactive,
+            !paused && !sim.finished,
+        );
 
         if !paused && preview_alpha > 0.004 {
             let goal_layout =

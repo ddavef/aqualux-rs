@@ -106,6 +106,66 @@ impl Canvas {
         }));
     }
 
+    pub fn draw_rounded_glow(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        fill: (u8, u8, u8, u8),
+        halo: Option<(u8, u8, u8, u8, f32)>,
+        feather: f32,
+    ) {
+        self.last_sprite_pushed = false;
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let feather = feather.max(0.5);
+        let (sr, sg, sb, sa, st_w) = halo.unwrap_or((0, 0, 0, 0, 0.0));
+        let pad = st_w * 0.5 + feather + 2.0;
+        self.cmds.push(DrawCmd::Shape(ShapeInstance {
+            bounds: [
+                rect.x - pad,
+                rect.y - pad,
+                rect.w + pad * 2.0,
+                rect.h + pad * 2.0,
+            ],
+            p0: [rect.x, rect.y, rect.w, rect.h],
+            p1: [0.0; 4],
+            fill: rgba_f(fill),
+            stroke: rgba_f((sr, sg, sb, sa)),
+            meta: [1.0, st_w, radius.max(0.0), feather],
+        }));
+    }
+
+    pub fn draw_corner_arcs(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        corner_span: f32,
+        thickness: f32,
+        rgba: (u8, u8, u8, u8),
+        feather: f32,
+    ) {
+        self.last_sprite_pushed = false;
+        if rect.w <= 0.0 || rect.h <= 0.0 || thickness <= 0.0 || rgba.3 == 0 {
+            return;
+        }
+        let feather = feather.max(0.0);
+        let pad = thickness * 0.5 + feather + 2.0;
+        self.cmds.push(DrawCmd::Shape(ShapeInstance {
+            bounds: [
+                rect.x - pad,
+                rect.y - pad,
+                rect.w + pad * 2.0,
+                rect.h + pad * 2.0,
+            ],
+            p0: [rect.x, rect.y, rect.w, rect.h],
+            p1: [corner_span.max(1.0), 0.0, 0.0, 0.0],
+            fill: [0.0; 4],
+            stroke: rgba_f(rgba),
+            meta: [1.0, thickness, radius.max(0.0), feather],
+        }));
+    }
+
     pub fn draw_modal_bubble(&mut self, rect: Rect) {
         self.last_sprite_pushed = false;
         let pad = 6.0;
@@ -192,6 +252,38 @@ impl Canvas {
             p0: [cx, cy, 0.0, 0.0],
             p1: [0.0; 4],
             fill: [1.0, 1.0, 1.0, op],
+            stroke: [0.0; 4],
+            meta: [3.0, 0.0, radius, 2.0],
+        }));
+    }
+
+    pub fn draw_tinted_glow(&mut self, cx: f32, cy: f32, radius: f32, rgba: (u8, u8, u8, u8)) {
+        self.last_sprite_pushed = false;
+        if radius <= 0.0 || rgba.3 == 0 {
+            return;
+        }
+        let p = radius + 2.0;
+        self.cmds.push(DrawCmd::Shape(ShapeInstance {
+            bounds: [cx - p, cy - p, p * 2.0, p * 2.0],
+            p0: [cx, cy, 0.0, 0.0],
+            p1: [0.0; 4],
+            fill: rgba_f(rgba),
+            stroke: [0.0; 4],
+            meta: [3.0, 0.0, radius, 1.0],
+        }));
+    }
+
+    pub fn draw_tinted_orb(&mut self, cx: f32, cy: f32, radius: f32, rgba: (u8, u8, u8, u8)) {
+        self.last_sprite_pushed = false;
+        if radius <= 0.0 || rgba.3 == 0 {
+            return;
+        }
+        let p = radius + 2.0;
+        self.cmds.push(DrawCmd::Shape(ShapeInstance {
+            bounds: [cx - p, cy - p, p * 2.0, p * 2.0],
+            p0: [cx, cy, 0.0, 0.0],
+            p1: [0.0; 4],
+            fill: rgba_f(rgba),
             stroke: [0.0; 4],
             meta: [3.0, 0.0, radius, 2.0],
         }));
@@ -529,8 +621,10 @@ impl Canvas {
                             sh.p0[1] = ty(sh.p0[1]);
                             sh.p0[2] *= s;
                             sh.p0[3] *= s;
+                            sh.p1[0] *= s;
                             sh.meta[1] *= s;
                             sh.meta[2] *= s;
+                            sh.meta[3] *= s;
                         }
                         3 => {
                             sh.p0[0] = tx(sh.p0[0]);

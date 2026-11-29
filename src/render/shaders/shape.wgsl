@@ -152,11 +152,40 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     if kind == 1u {
         let half_ext = in.p0.zw * 0.5;
-        let d = sd_rounded_box(p - (in.p0.xy + half_ext), half_ext, radius);
+        let local = p - (in.p0.xy + half_ext);
+        let d = sd_rounded_box(local, half_ext, radius);
+        let corner_span = in.p1.x;
+        var ring_d = abs(d);
+        if corner_span > 0.001 {
+            let q = abs(local);
+            let cut = max(half_ext - vec2<f32>(corner_span), vec2<f32>(0.0));
+            let d_corner = max(cut.x - q.x, cut.y - q.y);
+            ring_d = length(vec2<f32>(d, max(d_corner, 0.0)));
+        }
+        if extra > 0.001 {
+            let feather = extra;
+            let hdr_boost = select(1.0, 1.28, stage.hdr_params.x > 0.5);
+            var res = vec4<f32>(0.0);
+            if in.fill.a > 0.001 {
+                let out_d = max(d, 0.0);
+                let u = clamp(out_d / feather, 0.0, 1.0);
+                let g = exp(-3.2 * u * u) * (1.0 - smoothstep(0.72, 1.0, u));
+                let boost = mix(hdr_boost, 1.0, u);
+                res = premul(vec4<f32>(in.fill.rgb * boost, in.fill.a * g));
+            }
+            if stroke_w > 0.0 && in.stroke.a > 0.001 {
+                let rim_d = max(ring_d - stroke_w * 0.5, 0.0);
+                let u = clamp(rim_d / feather, 0.0, 1.0);
+                let g = exp(-3.0 * u * u) * (1.0 - smoothstep(0.75, 1.0, u));
+                let boost = mix(hdr_boost, 1.0, u);
+                res = over_pm(premul(vec4<f32>(in.stroke.rgb * boost, in.stroke.a * g)), res);
+            }
+            return res;
+        }
         let f_cov = clamp(0.5 - d / aa, 0.0, 1.0);
         var res = premul(in.fill) * f_cov;
         if stroke_w > 0.0 && in.stroke.a > 0.001 {
-            let s_cov = clamp(0.5 - (abs(d) - stroke_w * 0.5) / aa, 0.0, 1.0);
+            let s_cov = clamp(0.5 - (ring_d - stroke_w * 0.5) / aa, 0.0, 1.0);
             res = over_pm(premul(in.stroke) * s_cov, res);
         }
         return res;
@@ -214,7 +243,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let hdr_boost = select(1.0, select(1.98, 1.65, extra > 1.5), stage.hdr_params.x > 0.5);
             let core_w = 1.0 - smoothstep(0.0, 0.55, t);
             let boost = mix(1.0, hdr_boost, core_w);
-            return vec4<f32>(g * boost * fa, g * boost * fa, g * boost * fa, fa);
+            let rgb = in.fill.rgb * (g * boost);
+            return vec4<f32>(rgb * fa, fa);
         }
         let d = dist - radius;
         if stroke_w > 0.0 {

@@ -737,6 +737,7 @@ pub fn render_editor(
     mouse_pos: (f32, f32),
     has_modal: bool,
     gamepad_cell: Option<(usize, usize)>,
+    gamepad_cursor_vis: Option<(f32, f32, f32, f32, f32)>,
     gamepad_painting: bool,
 ) {
     let mpos = if has_modal {
@@ -929,31 +930,26 @@ pub fn render_editor(
     }
 
     if !has_modal && let Some((gx, gy)) = gamepad_cell {
-        let (cx, cy) = layout.tile_center(gx, gy);
-        let gp_pulse = 0.5 + 0.5 * (time * 6.0).sin();
-        let half = layout.tile_px * 0.5 + 1.5 + gp_pulse * 1.5;
-        let rect = Rect::new(cx - half, cy - half, half * 2.0, half * 2.0);
-        let radius = (layout.tile_px * 0.14).clamp(6.0, 14.0);
-        let col = if gamepad_painting {
-            (0xFF, 0xE6, 0x60, 248)
+        let (fx, fy, alpha, scale, settle) =
+            gamepad_cursor_vis.unwrap_or((gx as f32, gy as f32, 1.0, 1.0, 0.0));
+        let cx = layout.origin_x + (fx + 0.5) * layout.tile_px;
+        let cy = layout.origin_y + (fy + 0.5) * layout.tile_px;
+        let mode = if gamepad_painting {
+            crate::ui::nav::BoardCursorMode::Holding
         } else {
-            (0x5C, 0xF0, 0xFF, 245)
+            crate::ui::nav::BoardCursorMode::Movable(state.draft.liquid_color)
         };
-        canvas.draw_rounded_rect(rect, radius, (0, 0, 0, 0), Some((8, 20, 48, 215, 4.5)));
-        canvas.draw_rounded_rect(
-            rect,
-            radius,
-            (0, 0, 0, 0),
-            Some((col.0, col.1, col.2, col.3, 2.4)),
+        crate::ui::nav::draw_aqualux_board_cursor(
+            canvas,
+            cx,
+            cy,
+            layout.tile_px,
+            mode,
+            alpha,
+            scale,
+            settle,
+            time,
         );
-        let pad = half + 3.0;
-        let tick = (layout.tile_px * 0.16).clamp(7.0, 14.0);
-        for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-            let x0 = cx + sx * pad;
-            let y0 = cy + sy * pad;
-            canvas.draw_line(x0, y0, x0 - sx * tick, y0, 2.4, col);
-            canvas.draw_line(x0, y0, x0, y0 - sy * tick, 2.4, col);
-        }
     }
 
     render_left_palette(canvas, &renderer.bank, &renderer.fonts, state, mpos);

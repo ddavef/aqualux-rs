@@ -66,6 +66,7 @@ impl GameApp {
         self.hovered_tile = None;
         self.editor_gamepad_zone = EditorGamepadZone::Canvas;
         self.editor_cursor = None;
+        self.editor_cursor_visual = None;
         self.gamepad_editor_painting = false;
         self.screen = Screen::Editor;
     }
@@ -110,6 +111,7 @@ impl GameApp {
     pub fn close_editor_to_hub(&mut self) {
         self.editor_gamepad_zone = EditorGamepadZone::Canvas;
         self.editor_cursor = None;
+        self.editor_cursor_visual = None;
         self.gamepad_editor_painting = false;
         let restore = self.editor.take().map(|e| (e.pack_id, e.level_idx));
         self.open_custom_hub(self.custom_hub.play_focused);
@@ -656,6 +658,9 @@ impl GameApp {
         self.gamepad_hold_swap = None;
         self.gamepad_editor_painting = false;
         self.ui_focus = None;
+        self.last_floating_focus = None;
+        self.board_cursor_visual = None;
+        self.editor_cursor_visual = None;
         if self.screen != Screen::Editor || !self.modals.is_empty() {
             return;
         }

@@ -37,7 +37,7 @@ use crate::save::{LevelRecord, SaveData};
 use champion::ChampionState;
 use custom_hub::CustomHubState;
 use editor::EditorState;
-use nav::UiFocusState;
+use nav::{BoardCursorVisual, UiFocusState};
 use rand::rngs::StdRng;
 use std::path::Path;
 use std::sync::Arc;
@@ -187,10 +187,13 @@ pub struct GameApp {
     pub(crate) hovered_tile: Option<(usize, usize)>,
     pub(crate) input_mode: InputMode,
     pub(crate) board_cursor: Option<(usize, usize)>,
+    pub(crate) board_cursor_visual: Option<BoardCursorVisual>,
     pub(crate) gamepad_hold_swap: Option<(usize, usize)>,
     pub(crate) ui_focus: Option<UiFocusState>,
+    pub(crate) last_floating_focus: Option<(Screen, &'static str, crate::render::Rect)>,
     pub(crate) editor_gamepad_zone: EditorGamepadZone,
     pub(crate) editor_cursor: Option<(usize, usize)>,
+    pub(crate) editor_cursor_visual: Option<BoardCursorVisual>,
     pub(crate) gamepad_editor_painting: bool,
     pub time: f32,
     pub blurbs: Vec<ScoreBlurbFx>,
@@ -304,10 +307,13 @@ impl GameApp {
             hovered_tile: None,
             input_mode: InputMode::Mouse,
             board_cursor: None,
+            board_cursor_visual: None,
             gamepad_hold_swap: None,
             ui_focus: None,
+            last_floating_focus: None,
             editor_gamepad_zone: EditorGamepadZone::Canvas,
             editor_cursor: None,
+            editor_cursor_visual: None,
             gamepad_editor_painting: false,
             time: 0.0,
             blurbs: Vec::new(),
@@ -442,6 +448,7 @@ impl GameApp {
         let dt = dt.clamp(0.0, 0.05);
         self.update_inner(dt);
         self.sync_ui_focus();
+        self.tick_focus_visuals(dt);
         self.update_gamepad_feedback(dt);
     }
 

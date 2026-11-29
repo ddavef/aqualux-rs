@@ -8,6 +8,7 @@ use crate::render::{
     TextOutline, draw_sprite_title,
 };
 use crate::save::SaveData;
+use crate::ui::nav::{UiFocusRender, draw_gamepad_ui_focus};
 use crate::ui::title_data::{
     BUTTON_RIGHT, BUTTON_SPACING, BUTTON_Y, INFO_GUTTER, TICKER_TEXT, menu_entries,
 };
@@ -223,6 +224,113 @@ pub fn build_title_buttons(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn title_button_visual_pose(
+    submenu: TitleSubmenu,
+    save: &SaveData,
+    fonts: &FontSet,
+    title_age: f32,
+    menu_anim: TitleMenuAnim,
+    wait_profile_latched: bool,
+    hiding_age: Option<f32>,
+    button_id: Option<&str>,
+) -> Option<(Rect, f32, f32)> {
+    if let Some(h) = hiding_age {
+        let fade = 1.0 - quad_out((h / 0.45).clamp(0.0, 1.0));
+        if fade <= 0.004 {
+            return None;
+        }
+        if button_id == Some("btn_change_profile") && save.has_profile() {
+            let w = fonts.measure_width(FontFamily::Neuropol, "[Change Profile]", 18.0);
+            return Some((Rect::new(775.0 - w, 45.0, w.max(1.0), 24.0), fade, 1.0));
+        }
+        if button_id == Some("btn_mmg") {
+            let w = fonts.measure_width(FontFamily::Neuropol, "milkmangames.com", 18.0);
+            return Some((Rect::new(790.0 - w, 570.0, w.max(1.0), 24.0), fade, 1.0));
+        }
+        let entries = menu_entries(submenu, save);
+        let (base_y, spacing, font_size) = title_menu_metrics(entries.len());
+        let mut non_empty_idx = 0usize;
+        let mut fallback: Option<(usize, usize, &str)> = None;
+        for (i, e) in entries.iter().enumerate() {
+            if e.label.is_empty() {
+                continue;
+            }
+            if e.action.is_some() {
+                if fallback.is_none() {
+                    fallback = Some((i, non_empty_idx, e.label));
+                }
+                if button_id == Some(e.id) {
+                    let width = fonts.measure_width(FontFamily::Neuropol, e.label, font_size);
+                    let (cur_left, _, _, _) =
+                        menu_button_pose(width, i, non_empty_idx, title_age, menu_anim, hiding_age);
+                    let rect = Rect::new(
+                        cur_left,
+                        base_y + i as f32 * spacing,
+                        width.max(1.0),
+                        spacing,
+                    );
+                    return Some((rect, fade, 1.0));
+                }
+            }
+            non_empty_idx += 1;
+        }
+        if let Some((i, ne_idx, label)) = fallback {
+            let width = fonts.measure_width(FontFamily::Neuropol, label, font_size);
+            let (cur_left, _, _, _) =
+                menu_button_pose(width, i, ne_idx, title_age, menu_anim, hiding_age);
+            let rect = Rect::new(
+                cur_left,
+                base_y + i as f32 * spacing,
+                width.max(1.0),
+                spacing,
+            );
+            return Some((rect, fade, 1.0));
+        }
+        return None;
+    }
+
+    if wait_profile_latched {
+        return None;
+    }
+
+    let entries = menu_entries(submenu, save);
+    let (base_y, spacing, font_size) = title_menu_metrics(entries.len());
+    let mut non_empty_idx = 0usize;
+    let mut first_target: Option<(usize, usize, &str)> = None;
+    for (i, e) in entries.iter().enumerate() {
+        if e.label.is_empty() {
+            continue;
+        }
+        if e.action.is_some() {
+            first_target = Some((i, non_empty_idx, e.label));
+            break;
+        }
+        non_empty_idx += 1;
+    }
+    let (i, ne_idx, label) = first_target?;
+    let width = fonts.measure_width(FontFamily::Neuropol, label, font_size);
+    let (cur_left, _, _, is_tweening) =
+        menu_button_pose(width, i, ne_idx, title_age, menu_anim, None);
+    let rect = Rect::new(
+        cur_left,
+        base_y + i as f32 * spacing,
+        width.max(1.0),
+        spacing,
+    );
+    match menu_anim {
+        TitleMenuAnim::FadeIn { elapsed } if elapsed < 0.5 => {
+            let u = (elapsed / 0.5).clamp(0.0, 1.0);
+            Some((rect, quad_out(u), 0.86 + 0.14 * back_out(u)))
+        }
+        TitleMenuAnim::InitialSlide if is_tweening && title_age >= 4.0 => {
+            let u = ((title_age - 4.0) / 0.40).clamp(0.0, 1.0);
+            Some((rect, quad_out(u), 1.0))
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn render_title_screen(
     canvas: &mut Canvas,
     assets: &AssetBundle,
@@ -239,6 +347,8 @@ pub fn render_title_screen(
     hiding_age: Option<f32>,
     modal_open: bool,
     mouse_pos: (f32, f32),
+    gamepad_focus: Option<UiFocusRender>,
+    time: f32,
 ) {
     backgrounds.draw_night_hills_rear(canvas, assets, bank, bg_anim);
 
@@ -276,6 +386,10 @@ pub fn render_title_screen(
         280.0
     };
     draw_sprite_title(canvas, assets, bank, title_x, 200.0, title_age);
+
+    if let Some(focus) = gamepad_focus {
+        draw_gamepad_ui_focus(canvas, focus, time);
+    }
 
     let entries = menu_entries(submenu, save);
     let (base_y, spacing, font_size) = title_menu_metrics(entries.len());

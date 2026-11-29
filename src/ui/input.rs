@@ -66,6 +66,9 @@ impl GameApp {
             self.gamepad_hold_swap = None;
             self.finish_gamepad_editor_stroke();
             self.ui_focus = None;
+            self.last_floating_focus = None;
+            self.board_cursor_visual = None;
+            self.editor_cursor_visual = None;
         }
         self.mouse_pos = (x, y);
         if let Some(sl) = self.dragging_slider {
@@ -165,6 +168,9 @@ impl GameApp {
         self.gamepad_hold_swap = None;
         self.finish_gamepad_editor_stroke();
         self.ui_focus = None;
+        self.last_floating_focus = None;
+        self.board_cursor_visual = None;
+        self.editor_cursor_visual = None;
         self.mouse_pos = (x, y);
         if let Some(ModalState::Options { allow_difficulty }) = self.modals.last() {
             let show_cal = self.hdr_available && self.hdr_manual_calibration;
@@ -501,7 +507,7 @@ impl GameApp {
         }
     }
 
-    fn ensure_editor_cursor(&mut self) -> Option<(usize, usize)> {
+    pub(crate) fn ensure_editor_cursor(&mut self) -> Option<(usize, usize)> {
         let (cols, rows) = self
             .editor
             .as_ref()
@@ -656,7 +662,7 @@ impl GameApp {
         }
     }
 
-    fn ensure_campaign_cursor(&mut self) -> Option<(usize, usize)> {
+    pub(crate) fn ensure_campaign_cursor(&mut self) -> Option<(usize, usize)> {
         let sim = self.campaign_sim.as_ref()?;
         let (cols, rows) = (sim.level.cols, sim.level.rows);
         if cols == 0 || rows == 0 {
@@ -681,7 +687,7 @@ impl GameApp {
         Some(pos)
     }
 
-    fn ensure_match_cursor(&mut self) -> Option<(usize, usize)> {
+    pub(crate) fn ensure_match_cursor(&mut self) -> Option<(usize, usize)> {
         let sim = self.match_sim.as_ref()?;
         let (cols, rows) = (sim.level.cols, sim.level.rows);
         if cols == 0 || rows == 0 {

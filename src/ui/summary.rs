@@ -6,6 +6,7 @@ use crate::render::easing::{back_in, back_out, bounce_out, quad_out, strong_in, 
 use crate::render::{
     Canvas, FontFamily, FontSet, GlowPreset, Rect, TexBank, TextAlign, TextOutline, draw_rainbow,
 };
+use crate::ui::nav::{UiFocusRender, draw_gamepad_ui_focus};
 use crate::ui::widgets::{ScoreRoller, UiAction, UiButton, draw_text_button};
 
 const CENTER_X: f32 = 415.0;
@@ -122,12 +123,25 @@ pub fn build_summary_buttons(summary: &SummaryState) -> Vec<UiButton> {
     out
 }
 
+#[cfg(test)]
 pub fn render_summary_screen(
     canvas: &mut Canvas,
     bank: &TexBank,
     fonts: &FontSet,
     summary: &SummaryState,
     mouse_pos: (f32, f32),
+) {
+    render_summary_screen_with_focus(canvas, bank, fonts, summary, mouse_pos, None, 0.0);
+}
+
+pub(crate) fn render_summary_screen_with_focus(
+    canvas: &mut Canvas,
+    bank: &TexBank,
+    fonts: &FontSet,
+    summary: &SummaryState,
+    mouse_pos: (f32, f32),
+    gamepad_focus: Option<UiFocusRender>,
+    time: f32,
 ) {
     let hide_t = summary.hiding.map(|(h, _)| h);
     let fade_late = hide_t
@@ -328,6 +342,9 @@ pub fn render_summary_screen(
     }
 
     if summary.age >= 2.9 {
+        if let Some(focus) = gamepad_focus {
+            draw_gamepad_ui_focus(canvas, focus, time);
+        }
         let ba = strong_in(((summary.age - 2.9) / 0.8).clamp(0.0, 1.0)) * fade_late;
         let r_cont = Rect::new(255.0, 494.0, 320.0, 38.0);
         let glow_u = quad_out((summary.age / 0.9).clamp(0.0, 1.0));

@@ -11,6 +11,7 @@ use crate::render::{
 };
 use crate::save::SaveData;
 use crate::ui::editor::{build_level_props_buttons, render_level_props_modal};
+use crate::ui::nav::{UiFocusRender, draw_gamepad_ui_focus};
 use crate::ui::profiles::{
     build_enter_name_buttons, build_profile_modal_buttons, render_enter_name_modal,
     render_profile_modal,
@@ -112,12 +113,33 @@ pub fn build_pause_buttons() -> Vec<UiButton> {
     ]
 }
 
+#[cfg(test)]
 pub fn render_pause_menu(
     canvas: &mut Canvas,
     fonts: &FontSet,
     exit_label: &str,
     mouse_pos: (f32, f32),
     pause_elapsed: f32,
+) {
+    render_pause_menu_with_focus(
+        canvas,
+        fonts,
+        exit_label,
+        mouse_pos,
+        pause_elapsed,
+        None,
+        0.0,
+    );
+}
+
+pub(crate) fn render_pause_menu_with_focus(
+    canvas: &mut Canvas,
+    fonts: &FontSet,
+    exit_label: &str,
+    mouse_pos: (f32, f32),
+    pause_elapsed: f32,
+    gamepad_focus: Option<UiFocusRender>,
+    time: f32,
 ) {
     canvas.fill_rect_alpha(
         Rect::new(0.0, 0.0, LOGICAL_W as f32, LOGICAL_H as f32),
@@ -128,6 +150,9 @@ pub fn render_pause_menu(
     );
     let menu_alpha = crate::render::easing::quad_out((pause_elapsed / 1.0).clamp(0.0, 1.0));
     let start = canvas.cmds.len();
+    if let Some(focus) = gamepad_focus {
+        draw_gamepad_ui_focus(canvas, focus, time);
+    }
     fonts.draw_stroked(
         canvas,
         FontFamily::Neuropol,
@@ -482,6 +507,7 @@ pub fn build_modal_buttons(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_modal_stack(
     canvas: &mut Canvas,
@@ -498,6 +524,43 @@ pub fn render_modal_stack(
     hdr_manual_calibration: bool,
     time: f32,
     mouse_pos: (f32, f32),
+) {
+    render_modal_stack_with_focus(
+        canvas,
+        assets,
+        bank,
+        fonts,
+        save,
+        modals,
+        modal_ages,
+        trophy_hover_age,
+        options_windowed_checked,
+        options_hdr_checked,
+        hdr_available,
+        hdr_manual_calibration,
+        time,
+        mouse_pos,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_modal_stack_with_focus(
+    canvas: &mut Canvas,
+    assets: &AssetBundle,
+    bank: &TexBank,
+    fonts: &FontSet,
+    save: &SaveData,
+    modals: &[ModalState],
+    modal_ages: &[f32],
+    trophy_hover_age: f32,
+    options_windowed_checked: bool,
+    options_hdr_checked: bool,
+    hdr_available: bool,
+    hdr_manual_calibration: bool,
+    time: f32,
+    mouse_pos: (f32, f32),
+    gamepad_focus: Option<UiFocusRender>,
 ) {
     let last_idx = modals.len().saturating_sub(1);
     for (idx, m) in modals.iter().enumerate() {
@@ -590,6 +653,11 @@ pub fn render_modal_stack(
             ModalState::EndlessSetup(cfg) => {
                 render_endless_setup_modal(canvas, bank, fonts, *cfg, time, mpos);
             }
+        }
+        if idx == last_idx
+            && let Some(focus) = gamepad_focus
+        {
+            draw_gamepad_ui_focus(canvas, focus, time);
         }
         if matches!(m, ModalState::TrophyRoom { .. }) {
             canvas.transform_cmds_since(start, 400.0, 300.0, 1.0, eased.clamp(0.0, 1.0));

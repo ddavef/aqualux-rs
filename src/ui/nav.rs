@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 ddavef aqualux-rs
 
+use crate::game::GameColor;
 use crate::gamepad::{GamepadButton, GamepadDir, GamepadEvent};
 use crate::render::hdr::{HDR_PAPER_WHITE_MAX, HDR_PAPER_WHITE_MIN, HDR_PEAK_MAX, HDR_PEAK_MIN};
 use crate::render::{Canvas, Rect};
@@ -44,11 +45,63 @@ pub(crate) enum UiNavContext {
     Champion,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UiFocusStyle {
+    FloatingText,
+    Slider,
+    AquaFrame,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UiFocusRender {
+    pub rect: Rect,
+    pub style: UiFocusStyle,
+    pub alpha: f32,
+    pub scale: f32,
+    pub settle: f32,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct UiFocusState {
     pub context: UiNavContext,
     pub target: UiNavTarget,
+    pub id: &'static str,
     pub rect: Rect,
+    pub display_rect: Rect,
+    pub style: UiFocusStyle,
+    pub settle: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoardCursorMode {
+    Holding,
+    Rotatable(GameColor),
+    Movable(GameColor),
+    Locked,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BoardCursorVisual {
+    pub grid_x: f32,
+    pub grid_y: f32,
+    pub target: (usize, usize),
+    pub settle: f32,
+    pub appear_age: f32,
+}
+
+pub(crate) fn focus_style_for(context: UiNavContext, target: &UiNavTarget) -> UiFocusStyle {
+    if matches!(target, UiNavTarget::Slider(_)) {
+        return UiFocusStyle::Slider;
+    }
+    match context {
+        UiNavContext::Title(_)
+        | UiNavContext::Paused
+        | UiNavContext::Summary
+        | UiNavContext::Champion => UiFocusStyle::FloatingText,
+        UiNavContext::Modal { .. } | UiNavContext::CustomHub | UiNavContext::EditorUi => {
+            UiFocusStyle::AquaFrame
+        }
+    }
 }
 
 fn rect_center(r: Rect) -> (f32, f32) {
@@ -163,39 +216,356 @@ pub(crate) fn spatial_step(
     None
 }
 
-pub(crate) fn draw_gamepad_ui_focus(canvas: &mut Canvas, rect: Rect, is_slider: bool, time: f32) {
-    let pulse = 0.5 + 0.5 * (time * 6.0).sin();
-    let pad = 3.0 + pulse * 1.2;
-    let outer = Rect::new(
-        rect.x - pad,
-        rect.y - pad,
-        rect.w + pad * 2.0,
-        rect.h + pad * 2.0,
-    );
-    let radius = (rect.h * 0.25).clamp(5.0, 12.0);
-    let accent = if is_slider {
-        (0xFF, 0xE6, 0x60, 248)
-    } else {
-        (0x70, 0xEA, 0xFF, 245)
+fn scale_u8_alpha(base: f32, factor: f32) -> u8 {
+    (base * factor).round().clamp(0.0, 255.0) as u8
+}
+
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn damp_rect(cur: Rect, target: Rect, t: f32) -> Rect {
+    if (cur.x - target.x).abs() <= 0.25
+        && (cur.y - target.y).abs() <= 0.25
+        && (cur.w - target.w).abs() <= 0.25
+        && (cur.h - target.h).abs() <= 0.25
+    {
+        return target;
+    }
+    Rect::new(
+        lerp_f32(cur.x, target.x, t),
+        lerp_f32(cur.y, target.y, t),
+        lerp_f32(cur.w, target.w, t),
+        lerp_f32(cur.h, target.h, t),
+    )
+}
+
+type RgbTriplet = ((u8, u8, u8), (u8, u8, u8), (u8, u8, u8));
+
+fn liquid_cursor_palette(color: GameColor) -> RgbTriplet {
+    match color {
+        GameColor::Blue => ((0x3A, 0xD4, 0xFF), (0x92, 0xF2, 0xFF), (0xD6, 0xFB, 0xFF)),
+        GameColor::Green => ((0x38, 0xE8, 0x9C), (0x9C, 0xFF, 0xD2), (0xDB, 0xFF, 0xEE)),
+        GameColor::Violet => ((0xB2, 0x7A, 0xFF), (0xDB, 0xBC, 0xFF), (0xF1, 0xE4, 0xFF)),
+        GameColor::Red => ((0xFF, 0x62, 0x7A), (0xFF, 0xAE, 0xBC), (0xFF, 0xDE, 0xE5)),
+        GameColor::Orange => ((0xFF, 0x9F, 0x45), (0xFF, 0xD2, 0x98), (0xFF, 0xEE, 0xD2)),
+        GameColor::Yellow => ((0xFF, 0xDF, 0x52), (0xFF, 0xF1, 0x9E), (0xFF, 0xFA, 0xD6)),
+        GameColor::White | GameColor::Grey => {
+            ((0x72, 0xDE, 0xFF), (0xCD, 0xF4, 0xFF), (0xEC, 0xFC, 0xFF))
+        }
+    }
+}
+
+pub(crate) fn draw_gamepad_ui_focus(canvas: &mut Canvas, focus: UiFocusRender, time: f32) {
+    if focus.alpha <= 0.004 || focus.scale <= 0.01 {
+        return;
+    }
+    let rect = focus.rect;
+    let cx = rect.x + rect.w * 0.5;
+    let cy = rect.y + rect.h * 0.5;
+    let start = canvas.cmds.len();
+    let pulse = 0.5 + 0.5 * (time * 4.2).sin();
+    let bloom = focus.settle.clamp(0.0, 1.0);
+    let bloom = bloom * bloom;
+
+    match focus.style {
+        UiFocusStyle::FloatingText => {
+            let pad_x = 14.0 + pulse * 1.6 + bloom * 3.0;
+            let pad_y = 3.5 + pulse * 0.8 + bloom * 1.2;
+            let pill = Rect::new(
+                rect.x - pad_x,
+                rect.y - pad_y,
+                rect.w + pad_x * 2.0,
+                rect.h + pad_y * 2.0,
+            );
+            let radius = (pill.h * 0.5).clamp(10.0, 22.0);
+            let glow_fill_a = scale_u8_alpha(92.0 + pulse * 30.0 + bloom * 32.0, 1.0);
+            let glow_halo_a = scale_u8_alpha(145.0 + pulse * 45.0 + bloom * 50.0, 1.0);
+            canvas.draw_rounded_glow(
+                pill,
+                radius,
+                (0x1B, 0x7A, 0xC8, glow_fill_a),
+                Some((0x50, 0xDF, 0xFF, glow_halo_a, 2.2)),
+                11.0 + bloom * 5.0,
+            );
+            let rim_a = scale_u8_alpha(185.0 + pulse * 30.0 + bloom * 15.0, 1.0);
+            canvas.draw_rounded_rect(
+                pill,
+                radius,
+                (0x12, 0x4D, 0x8F, 72),
+                Some((0x72, 0xEC, 0xFF, rim_a, 1.5)),
+            );
+            let spec_h = (pill.h * 0.34).clamp(4.0, 10.0);
+            let inset_x = (radius * 0.55).max(6.0);
+            let spec = Rect::new(
+                pill.x + inset_x,
+                pill.y + 2.5,
+                (pill.w - inset_x * 2.0).max(4.0),
+                spec_h,
+            );
+            canvas.draw_rounded_rect(
+                spec,
+                (spec_h * 0.5).clamp(2.0, 6.0),
+                (0xD8, 0xF8, 0xFF, scale_u8_alpha(38.0 + pulse * 14.0, 1.0)),
+                None,
+            );
+            let bob = (time * 4.2).sin() * 2.2;
+            let glow_r = 15.0 + pulse * 2.5 + bloom * 3.5;
+            let orb_r = 9.5 + pulse * 1.4 + bloom * 2.2;
+            for ox in [pill.x - 5.0 - bob, pill.x + pill.w + 5.0 + bob] {
+                canvas.draw_tinted_glow(
+                    ox,
+                    cy,
+                    glow_r,
+                    (0x46, 0xDC, 0xFF, scale_u8_alpha(175.0 + bloom * 55.0, 1.0)),
+                );
+                canvas.draw_tinted_orb(ox, cy, orb_r, (0xCA, 0xF8, 0xFF, 240));
+            }
+        }
+        UiFocusStyle::Slider => {
+            let pad = 3.5 + pulse * 1.1 + bloom * 2.0;
+            let outer = Rect::new(
+                rect.x - pad,
+                rect.y - pad,
+                rect.w + pad * 2.0,
+                rect.h + pad * 2.0,
+            );
+            let radius = (outer.h * 0.42).clamp(6.0, 14.0);
+            canvas.draw_rounded_glow(
+                outer,
+                radius,
+                (
+                    0xFF,
+                    0xD8,
+                    0x48,
+                    scale_u8_alpha(30.0 + pulse * 14.0 + bloom * 10.0, 1.0),
+                ),
+                Some((
+                    0xFF,
+                    0xE2,
+                    0x62,
+                    scale_u8_alpha(165.0 + pulse * 35.0 + bloom * 15.0, 1.0),
+                    2.5,
+                )),
+                9.5 + bloom * 4.0,
+            );
+            canvas.draw_rounded_rect(outer, radius, (0, 0, 0, 0), Some((6, 18, 44, 210, 3.6)));
+            canvas.draw_rounded_rect(
+                outer,
+                radius,
+                (0, 0, 0, 0),
+                Some((0xFF, 0xEE, 0x86, 245, 1.8)),
+            );
+
+            let nudge = pulse * 1.8;
+            let lx = outer.x - 5.5 - nudge;
+            let rx = outer.x + outer.w + 5.5 + nudge;
+            let sz = 5.2;
+            let gold = (0xFF, 0xEE, 0x80, 248);
+            let shadow = (6, 18, 44, 210);
+            canvas.draw_tinted_glow(lx - sz * 0.5, cy, 12.5, (0xFF, 0xDF, 0x58, 130));
+            canvas.draw_tinted_glow(rx + sz * 0.5, cy, 12.5, (0xFF, 0xDF, 0x58, 130));
+            canvas.draw_line(lx - sz, cy, lx, cy - sz, 3.8, shadow);
+            canvas.draw_line(lx - sz, cy, lx, cy + sz, 3.8, shadow);
+            canvas.draw_line(rx + sz, cy, rx, cy - sz, 3.8, shadow);
+            canvas.draw_line(rx + sz, cy, rx, cy + sz, 3.8, shadow);
+            canvas.draw_line(lx - sz, cy, lx, cy - sz, 2.0, gold);
+            canvas.draw_line(lx - sz, cy, lx, cy + sz, 2.0, gold);
+            canvas.draw_line(rx + sz, cy, rx, cy - sz, 2.0, gold);
+            canvas.draw_line(rx + sz, cy, rx, cy + sz, 2.0, gold);
+        }
+        UiFocusStyle::AquaFrame => {
+            let pad = 3.5 + pulse * 1.2 + bloom * 2.2;
+            let outer = Rect::new(
+                rect.x - pad,
+                rect.y - pad,
+                rect.w + pad * 2.0,
+                rect.h + pad * 2.0,
+            );
+            let radius = (outer.h * 0.28).clamp(6.0, 14.0);
+            canvas.draw_rounded_glow(
+                outer,
+                radius,
+                (
+                    0x45,
+                    0xD8,
+                    0xFF,
+                    scale_u8_alpha(26.0 + pulse * 14.0 + bloom * 14.0, 1.0),
+                ),
+                Some((
+                    0x48,
+                    0xDE,
+                    0xFF,
+                    scale_u8_alpha(175.0 + pulse * 45.0 + bloom * 35.0, 1.0),
+                    2.6,
+                )),
+                9.5 + bloom * 4.5,
+            );
+            canvas.draw_rounded_rect(outer, radius, (0, 0, 0, 0), Some((6, 18, 46, 215, 3.6)));
+            canvas.draw_rounded_rect(
+                outer,
+                radius,
+                (0, 0, 0, 0),
+                Some((
+                    0x96,
+                    0xF4,
+                    0xFF,
+                    scale_u8_alpha(225.0 + bloom * 30.0, 1.0),
+                    1.8,
+                )),
+            );
+            let span = (outer.w.min(outer.h) * 0.26).clamp(8.0, 16.0);
+            canvas.draw_corner_arcs(
+                outer,
+                radius,
+                span,
+                2.4,
+                (0xE8, 0xFD, 0xFF, scale_u8_alpha(215.0 + bloom * 40.0, 1.0)),
+                0.0,
+            );
+            let inset = radius * 0.293;
+            let glint_r = (7.5 + pulse * 1.2 + bloom * 1.8).min(outer.h * 0.42);
+            canvas.draw_tinted_orb(
+                outer.x + inset,
+                outer.y + inset,
+                glint_r,
+                (0xDC, 0xFC, 0xFF, 235),
+            );
+            canvas.draw_tinted_orb(
+                outer.x + outer.w - inset,
+                outer.y + outer.h - inset,
+                glint_r,
+                (0xDC, 0xFC, 0xFF, 235),
+            );
+        }
+    }
+
+    canvas.transform_cmds_since(start, cx, cy, focus.scale, focus.alpha);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_aqualux_board_cursor(
+    canvas: &mut Canvas,
+    cx: f32,
+    cy: f32,
+    tile_px: f32,
+    mode: BoardCursorMode,
+    alpha: f32,
+    scale: f32,
+    settle: f32,
+    time: f32,
+) {
+    if alpha <= 0.004 || scale <= 0.01 || tile_px <= 1.0 {
+        return;
+    }
+    let pulse = 0.5 + 0.5 * (time * 4.8).sin();
+    let bloom = settle.clamp(0.0, 1.0);
+    let bloom = bloom * bloom;
+    let (halo, rim, orb, mode_alpha, glow_boost) = match mode {
+        BoardCursorMode::Holding => (
+            (0xFF, 0xDF, 0x50),
+            (0xFF, 0xF3, 0x9C),
+            (0xFF, 0xFA, 0xC4),
+            1.0,
+            1.2,
+        ),
+        BoardCursorMode::Rotatable(color) => {
+            let (h, r, o) = liquid_cursor_palette(color);
+            (h, r, o, 1.0, 1.15)
+        }
+        BoardCursorMode::Movable(color) => {
+            let (h, r, o) = liquid_cursor_palette(color);
+            (h, r, o, 0.98, 1.0)
+        }
+        BoardCursorMode::Locked => (
+            (0x7A, 0xA6, 0xC8),
+            (0xB6, 0xD2, 0xEA),
+            (0xD8, 0xEC, 0xFA),
+            0.68,
+            0.7,
+        ),
     };
-    canvas.draw_rounded_rect(outer, radius, (0, 0, 0, 0), Some((8, 20, 48, 210, 4.2)));
+
+    let half = tile_px * 0.5 + 1.5 + pulse * 1.4 + bloom * 2.0;
+    let rect = Rect::new(cx - half, cy - half, half * 2.0, half * 2.0);
+    let radius = (tile_px * 0.22).clamp(9.0, 18.0);
+    let start = canvas.cmds.len();
+
+    canvas.draw_rounded_glow(
+        rect,
+        radius,
+        (
+            halo.0,
+            halo.1,
+            halo.2,
+            scale_u8_alpha((26.0 + pulse * 12.0 + bloom * 14.0) * glow_boost, 1.0),
+        ),
+        Some((
+            halo.0,
+            halo.1,
+            halo.2,
+            scale_u8_alpha((170.0 + pulse * 45.0 + bloom * 35.0) * glow_boost, 1.0),
+            2.8,
+        )),
+        10.0 + bloom * 4.0,
+    );
     canvas.draw_rounded_rect(
-        outer,
+        rect,
         radius,
         (0, 0, 0, 0),
-        Some((accent.0, accent.1, accent.2, accent.3, 2.2)),
+        Some((
+            rim.0,
+            rim.1,
+            rim.2,
+            scale_u8_alpha(105.0 + pulse * 20.0, 1.0),
+            1.3,
+        )),
     );
 
-    if is_slider {
-        let cy = outer.y + outer.h * 0.5;
-        let lx = outer.x - 5.0;
-        let rx = outer.x + outer.w + 5.0;
-        let sz = 5.0;
-        canvas.draw_line(lx - sz, cy, lx, cy - sz, 2.2, accent);
-        canvas.draw_line(lx - sz, cy, lx, cy + sz, 2.2, accent);
-        canvas.draw_line(rx + sz, cy, rx, cy - sz, 2.2, accent);
-        canvas.draw_line(rx + sz, cy, rx, cy + sz, 2.2, accent);
+    let outer_pad = 2.5 + pulse * 0.6;
+    let outer = Rect::new(
+        rect.x - outer_pad,
+        rect.y - outer_pad,
+        rect.w + outer_pad * 2.0,
+        rect.h + outer_pad * 2.0,
+    );
+    let outer_radius = radius + outer_pad;
+    let corner_span = (tile_px * 0.28).clamp(11.0, 24.0);
+    canvas.draw_corner_arcs(
+        outer,
+        outer_radius,
+        corner_span,
+        3.2,
+        (
+            halo.0,
+            halo.1,
+            halo.2,
+            scale_u8_alpha(190.0 * glow_boost, 1.0),
+        ),
+        6.0,
+    );
+    canvas.draw_corner_arcs(outer, outer_radius, corner_span, 4.6, (5, 16, 44, 185), 0.0);
+    canvas.draw_corner_arcs(
+        outer,
+        outer_radius,
+        corner_span,
+        2.4,
+        (rim.0, rim.1, rim.2, 248),
+        0.0,
+    );
+
+    let inset = outer_radius * 0.293;
+    let orb_r = (tile_px * 0.105).clamp(6.5, 10.5) + pulse * 1.0 + bloom * 1.6;
+    for (ox, oy) in [
+        (outer.x + inset, outer.y + inset),
+        (outer.x + outer.w - inset, outer.y + inset),
+        (outer.x + inset, outer.y + outer.h - inset),
+        (outer.x + outer.w - inset, outer.y + outer.h - inset),
+    ] {
+        canvas.draw_tinted_orb(ox, oy, orb_r, (orb.0, orb.1, orb.2, 242));
     }
+
+    canvas.transform_cmds_since(start, cx, cy, scale, alpha * mode_alpha);
 }
 
 impl GameApp {
@@ -364,12 +734,124 @@ impl GameApp {
     }
 
     fn set_ui_focus(&mut self, context: UiNavContext, item: UiNavItem) {
+        let style = focus_style_for(context, &item.target);
+        let (display_rect, settle) = match &self.ui_focus {
+            Some(prev) if prev.context == context && prev.target == item.target => {
+                (prev.display_rect, prev.settle)
+            }
+            Some(prev) if prev.context == context => (prev.display_rect, 1.0),
+            _ => (item.rect, 0.65),
+        };
+        if matches!(
+            context,
+            UiNavContext::Title(_) | UiNavContext::Summary | UiNavContext::Champion
+        ) {
+            self.last_floating_focus = Some((self.screen, item.id, item.rect));
+        }
         self.ui_focus = Some(UiFocusState {
             context,
             target: item.target,
+            id: item.id,
             rect: item.rect,
+            display_rect,
+            style,
+            settle,
         });
         self.sync_trophy_hover_from_focus();
+    }
+
+    pub(crate) fn tick_focus_visuals(&mut self, dt: f32) {
+        let t = 1.0 - (-24.0 * dt).exp();
+        if let Some(focus) = &mut self.ui_focus {
+            focus.display_rect = damp_rect(focus.display_rect, focus.rect, t);
+            focus.settle = (focus.settle - dt * 4.5).max(0.0);
+        }
+
+        if self.input_mode != InputMode::Gamepad {
+            self.board_cursor_visual = None;
+            self.editor_cursor_visual = None;
+            return;
+        }
+
+        if self.modals.is_empty() {
+            match self.screen {
+                Screen::Playing => {
+                    let click_to_continue = self
+                        .campaign_sim
+                        .as_ref()
+                        .and_then(|s| s.active_tutorial())
+                        .is_some_and(|tut| tut.click_to_continue());
+                    if self.campaign_sim.is_some()
+                        && !click_to_continue
+                        && self.board_cursor.is_none()
+                    {
+                        let _ = self.ensure_campaign_cursor();
+                    }
+                }
+                Screen::MatchPlaying => {
+                    if self.match_sim.is_some() && self.board_cursor.is_none() {
+                        let _ = self.ensure_match_cursor();
+                    }
+                }
+                Screen::Editor
+                    if self.editor_gamepad_zone == EditorGamepadZone::Canvas
+                        && self.editor_cursor.is_none() =>
+                {
+                    let _ = self.ensure_editor_cursor();
+                }
+                _ => {}
+            }
+        }
+
+        let update_board_vis = |vis: &mut Option<BoardCursorVisual>,
+                                pos: Option<(usize, usize)>| {
+            let Some((tx, ty)) = pos else {
+                *vis = None;
+                return;
+            };
+            let fx = tx as f32;
+            let fy = ty as f32;
+            if let Some(v) = vis {
+                if v.target != (tx, ty) {
+                    v.target = (tx, ty);
+                    v.settle = 1.0;
+                }
+                if (v.grid_x - fx).abs() <= 0.005 {
+                    v.grid_x = fx;
+                } else {
+                    v.grid_x = lerp_f32(v.grid_x, fx, t);
+                }
+                if (v.grid_y - fy).abs() <= 0.005 {
+                    v.grid_y = fy;
+                } else {
+                    v.grid_y = lerp_f32(v.grid_y, fy, t);
+                }
+                v.appear_age += dt;
+                v.settle = (v.settle - dt * 4.5).max(0.0);
+            } else {
+                *vis = Some(BoardCursorVisual {
+                    grid_x: fx,
+                    grid_y: fy,
+                    target: (tx, ty),
+                    settle: 0.7,
+                    appear_age: 0.0,
+                });
+            }
+        };
+
+        if matches!(self.screen, Screen::Playing | Screen::MatchPlaying) {
+            update_board_vis(&mut self.board_cursor_visual, self.board_cursor);
+        } else {
+            self.board_cursor_visual = None;
+        }
+
+        if self.screen == Screen::Editor
+            && self.editor_gamepad_zone == crate::ui::EditorGamepadZone::Canvas
+        {
+            update_board_vis(&mut self.editor_cursor_visual, self.editor_cursor);
+        } else {
+            self.editor_cursor_visual = None;
+        }
     }
 
     pub(crate) fn sync_trophy_hover_from_focus(&mut self) {
@@ -1215,9 +1697,18 @@ mod tests {
                 .any(|cmd| matches!(cmd, DrawCmd::SpriteTex(t, _) if *t == arrow_tid))
         );
         assert!(
-            c.cmds
-                .iter()
-                .any(|cmd| matches!(cmd, DrawCmd::Shape(sh) if (sh.meta[0] - 4.0).abs() < 0.1))
+            c.cmds.iter().any(|cmd| matches!(
+                cmd,
+                DrawCmd::Shape(sh) if (sh.meta[0] - 1.0).abs() < 0.1 && sh.p1[0] > 0.5
+            )),
+            "expected curved corner arcs from Aqualux editor canvas cursor"
+        );
+        assert!(
+            c.cmds.iter().any(|cmd| matches!(
+                cmd,
+                DrawCmd::Shape(sh) if (sh.meta[0] - 3.0).abs() < 0.1 && sh.meta[3] > 1.5
+            )),
+            "expected luminous droplet orbs from Aqualux editor canvas cursor"
         );
 
         // 5. West (Square) rotates tile under cursor 90 deg CW directly.
@@ -1302,6 +1793,302 @@ mod tests {
         app.editor.as_mut().unwrap().dirty = false;
         app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::East));
         assert_eq!(app.screen, Screen::CustomHub);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn modal_focus_pops_in_with_modal_transform() {
+        let Some(path) = asset_file_if_present() else {
+            return;
+        };
+        let bundle = AssetBundle::load_from_path(path).expect("real assets should load");
+        let tmp_dir = std::env::temp_dir().join("aqualux_nav_modal_popin_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut app = GameApp::new_with_custom_dir(bundle, Some(120), Some(&tmp_dir), test_gpu())
+            .expect("init app");
+        app.input_mode = InputMode::Gamepad;
+        app.clear_modals();
+        app.enter_title_screen();
+        app.title_age = 7.0;
+        app.title_menu_anim = TitleMenuAnim::Instant;
+        app.trigger_action(UiAction::OpenOptions);
+        app.sync_ui_focus();
+        assert_eq!(
+            app.ui_focus.as_ref().unwrap().target,
+            UiNavTarget::Slider(OptionsSliderKind::Sfx)
+        );
+
+        // At modal_age = 0.10 (below the old 0.20 cutoff), slider chevrons still emit with reduced alpha.
+        app.modal_ages = vec![0.10];
+        let mut c_early = Canvas::new();
+        c_early.begin_frame(1.0);
+        app.render(&mut c_early);
+        let early_chevrons: Vec<_> = c_early
+            .cmds
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DrawCmd::Shape(sh) if (sh.meta[0] - 4.0).abs() < 0.1 => Some(*sh),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !early_chevrons.is_empty(),
+            "modal slider focus should render immediately during pop-in"
+        );
+        let early_max_alpha = early_chevrons
+            .iter()
+            .map(|sh| sh.fill[3])
+            .fold(0.0_f32, f32::max);
+        assert!(
+            early_max_alpha < 0.85,
+            "expected partial alpha during modal pop-in, got {early_max_alpha}"
+        );
+
+        // At full age = 1.0, chevrons expand outward from (400, 300) and reach full opacity.
+        app.modal_ages = vec![1.0];
+        let mut c_full = Canvas::new();
+        c_full.begin_frame(1.0);
+        app.render(&mut c_full);
+        let full_chevrons: Vec<_> = c_full
+            .cmds
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DrawCmd::Shape(sh) if (sh.meta[0] - 4.0).abs() < 0.1 => Some(*sh),
+                _ => None,
+            })
+            .collect();
+        assert!(!full_chevrons.is_empty());
+        let full_max_alpha = full_chevrons
+            .iter()
+            .map(|sh| sh.fill[3])
+            .fold(0.0_f32, f32::max);
+        assert!(full_max_alpha > early_max_alpha);
+        let early_span_y = early_chevrons
+            .iter()
+            .map(|sh| (sh.p0[1] - 300.0).abs())
+            .fold(0.0_f32, f32::max);
+        let full_span_y = full_chevrons
+            .iter()
+            .map(|sh| (sh.p0[1] - 300.0).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            early_span_y < full_span_y,
+            "expected modal pop-in transform to scale focus toward (400, 300): {early_span_y} vs {full_span_y}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn title_pause_summary_focus_syncs_with_menu_animations() {
+        let Some(path) = asset_file_if_present() else {
+            return;
+        };
+        let bundle = AssetBundle::load_from_path(path).expect("real assets should load");
+        let tmp_dir = std::env::temp_dir().join("aqualux_nav_menu_sync_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut app = GameApp::new_with_custom_dir(bundle, Some(120), Some(&tmp_dir), test_gpu())
+            .expect("init app");
+        if !app.save.has_profile() {
+            app.save.set_or_create_profile("TestPilot");
+        }
+        app.input_mode = InputMode::Gamepad;
+        app.clear_modals();
+        app.enter_title_screen();
+        app.title_wait_profile_latched = false;
+
+        let count_focus_pills = |c: &Canvas| -> (usize, f32) {
+            let glows: Vec<f32> = c
+                .cmds
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    DrawCmd::Shape(sh) if (sh.meta[0] - 1.0).abs() < 0.1 && sh.meta[3] > 1.0 => {
+                        Some(sh.stroke[3].max(sh.fill[3]))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let max_a = glows.iter().copied().fold(0.0_f32, f32::max);
+            (glows.len(), max_a)
+        };
+
+        // 1. Title FadeIn and InitialSlide + title_hiding emit Aqualux capsule focus.
+        app.title_menu_anim = TitleMenuAnim::FadeIn { elapsed: 0.15 };
+        let mut c = Canvas::new();
+        c.begin_frame(1.0);
+        app.render(&mut c);
+        let (n, max_a) = count_focus_pills(&c);
+        assert!(
+            n > 0 && max_a < 0.95,
+            "FadeIn title should show partial-alpha capsule"
+        );
+
+        app.title_menu_anim = TitleMenuAnim::InitialSlide;
+        app.title_age = 4.5;
+        c.begin_frame(1.0);
+        app.render(&mut c);
+        assert!(
+            count_focus_pills(&c).0 > 0,
+            "InitialSlide title should show sliding capsule"
+        );
+
+        app.title_menu_anim = TitleMenuAnim::Instant;
+        app.title_age = 7.0;
+        app.sync_ui_focus();
+        app.title_hiding = Some((0.20, crate::ui::widgets::LaunchSource::ContinueCampaign));
+        c.begin_frame(1.0);
+        app.render(&mut c);
+        assert!(
+            count_focus_pills(&c).0 > 0,
+            "title_hiding should fade focus out cleanly"
+        );
+
+        // 2. Paused menu focus scales & fades in lockstep with pause_elapsed.
+        app.title_hiding = None;
+        app.launch_level_def(app.assets.campaign_levels[5].clone());
+        app.board_pop_elapsed = None;
+        let _ = app.campaign_sim.as_mut().unwrap().skip_tutorials();
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::Start));
+        assert_eq!(app.screen, Screen::Paused);
+        app.sync_ui_focus();
+        app.pause_elapsed = 0.25;
+        c.begin_frame(1.0);
+        app.render(&mut c);
+        let (pn, pmax) = count_focus_pills(&c);
+        assert!(
+            pn > 0 && pmax < 0.75,
+            "Paused focus should fade in with pause_elapsed"
+        );
+
+        // 3. Summary screen shows focus during early 2.9..3.7 fade-in.
+        let res = calculate_score(4, 5, 5000, 4, 5, 8000, true);
+        app.summary_state = Some(SummaryState::new(res, 0, 1000));
+        app.summary_state.as_mut().unwrap().age = 3.2;
+        app.screen = Screen::Summary;
+        app.ui_focus = None;
+        c.begin_frame(1.0);
+        app.render(&mut c);
+        let (sn, smax) = count_focus_pills(&c);
+        assert!(
+            sn > 0 && smax < 0.80,
+            "Summary focus should fade in at age=3.2"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn focus_glides_within_context_and_snaps_across_contexts() {
+        let Some(path) = asset_file_if_present() else {
+            return;
+        };
+        let bundle = AssetBundle::load_from_path(path).expect("real assets should load");
+        let tmp_dir = std::env::temp_dir().join("aqualux_nav_glide_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut app = GameApp::new_with_custom_dir(bundle, Some(120), Some(&tmp_dir), test_gpu())
+            .expect("init app");
+        if !app.save.has_profile() {
+            app.save.set_or_create_profile("TestPilot");
+        }
+        app.input_mode = InputMode::Gamepad;
+        app.clear_modals();
+        app.enter_title_screen();
+        app.title_age = 7.0;
+        app.title_menu_anim = TitleMenuAnim::Instant;
+        app.title_wait_profile_latched = false;
+        app.sync_ui_focus();
+
+        let start_y = app.ui_focus.as_ref().unwrap().rect.y;
+        app.on_gamepad_event(GamepadEvent::Dir(GamepadDir::Down));
+        let target_y = app.ui_focus.as_ref().unwrap().rect.y;
+        assert!((target_y - start_y).abs() > 10.0);
+        assert!(
+            (app.ui_focus.as_ref().unwrap().display_rect.y - start_y).abs() < 0.01,
+            "newly moved focus should start display_rect at previous item before gliding"
+        );
+
+        app.update(0.016);
+        let mid_y = app.ui_focus.as_ref().unwrap().display_rect.y;
+        assert!(
+            (mid_y - start_y).abs() > 1.0 && (mid_y - target_y).abs() > 1.0,
+            "display_rect.y should be midway between {start_y} and {target_y}, got {mid_y}"
+        );
+
+        for _ in 0..12 {
+            app.update(0.035);
+        }
+        assert!(
+            (app.ui_focus.as_ref().unwrap().display_rect.y - target_y).abs() < 0.5,
+            "display_rect.y should converge to target_y"
+        );
+
+        // Opening Options switches context -> display_rect must snap immediately (not glide from Title).
+        app.trigger_action(UiAction::OpenOptions);
+        app.sync_ui_focus();
+        let f = app.ui_focus.as_ref().unwrap();
+        assert!((f.display_rect.x - f.rect.x).abs() < 1e-4);
+        assert!((f.display_rect.y - f.rect.y).abs() < 1e-4);
+        assert!((f.display_rect.w - f.rect.w).abs() < 1e-4);
+        assert!((f.display_rect.h - f.rect.h).abs() < 1e-4);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn board_cursor_pops_in_and_glides_with_liquid_tint() {
+        let Some(path) = asset_file_if_present() else {
+            return;
+        };
+        let bundle = AssetBundle::load_from_path(path).expect("real assets should load");
+        let tmp_dir = std::env::temp_dir().join("aqualux_nav_board_cursor_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut app = GameApp::new_with_custom_dir(bundle, Some(120), Some(&tmp_dir), test_gpu())
+            .expect("init app");
+        app.input_mode = InputMode::Gamepad;
+        app.clear_modals();
+        app.launch_level_def(app.assets.campaign_levels[5].clone());
+        assert!(app.board_pop_elapsed.is_some());
+
+        // Single update auto-initializes board_cursor during Gamepad mode.
+        app.update(0.016);
+        assert!(app.board_cursor.is_some());
+
+        // Advance past tile PopIn delay so tiles & cursor are visible and scaling/bouncing.
+        app.board_pop_elapsed = Some((5.5, 3.5, 9.0, 0));
+        let mut c = Canvas::new();
+        c.begin_frame(1.0);
+        app.render(&mut c);
+        assert!(
+            c.cmds.iter().any(|cmd| matches!(
+                cmd,
+                DrawCmd::Shape(sh) if (sh.meta[0] - 1.0).abs() < 0.1 && sh.p1[0] > 0.5
+            )),
+            "expected board cursor corner arcs during PopIn"
+        );
+
+        // Finish PopIn -> move Right -> visual grid_x glides smoothly.
+        app.board_pop_elapsed = None;
+        let _ = app.campaign_sim.as_mut().unwrap().skip_tutorials();
+        app.board_cursor = Some((0, 0));
+        app.board_cursor_visual = None;
+        app.update(0.016);
+        app.on_gamepad_event(GamepadEvent::Dir(GamepadDir::Right));
+        assert_eq!(app.board_cursor, Some((1, 0)));
+        app.update(0.016);
+        let gx = app.board_cursor_visual.as_ref().unwrap().grid_x;
+        assert!(
+            gx > 0.05 && gx < 0.95,
+            "expected smooth glide grid_x, got {gx}"
+        );
+
+        // During HideDrop -> cursor fades cleanly without panic.
+        app.board_hide = Some((0.10, 0.0, 1.0, crate::ui::HideAfterBoard::None));
+        c.begin_frame(1.0);
+        app.render(&mut c);
+        assert!(
+            c.cmds.iter().any(|cmd| matches!(
+                cmd,
+                DrawCmd::Shape(sh) if (sh.meta[0] - 1.0).abs() < 0.1 && sh.p1[0] > 0.5
+            )),
+            "expected fading board cursor during early HideDrop"
+        );
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

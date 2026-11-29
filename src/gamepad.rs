@@ -1499,11 +1499,18 @@ mod tests {
         canvas.begin_frame(1.0);
         app.render(&mut canvas);
         assert!(
-            canvas
-                .cmds
-                .iter()
-                .any(|c| matches!(c, DrawCmd::Shape(sh) if (sh.meta[0] - 4.0).abs() < 0.1)),
-            "expected corner line ticks from gamepad board cursor"
+            canvas.cmds.iter().any(|c| matches!(
+                c,
+                DrawCmd::Shape(sh) if (sh.meta[0] - 1.0).abs() < 0.1 && sh.p1[0] > 0.5
+            )),
+            "expected curved corner arcs from Aqualux gamepad board cursor"
+        );
+        assert!(
+            canvas.cmds.iter().any(|c| matches!(
+                c,
+                DrawCmd::Shape(sh) if (sh.meta[0] - 3.0).abs() < 0.1 && sh.meta[3] > 1.5
+            )),
+            "expected luminous droplet orbs from Aqualux gamepad board cursor"
         );
         let arrow_tid = app
             .renderer
