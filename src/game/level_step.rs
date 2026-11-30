@@ -309,7 +309,7 @@ impl LevelSim {
                         self.selected = None;
                         self.select_age = 0.0;
                     }
-                    if self.is_accelerated {
+                    if self.fast_forward_triggered || self.is_accelerated {
                         self.tiles[my][mx].start_filling(Side::Center, true);
                     } else {
                         self.tiles[my][mx].timer = Some(FlowTimerState::new(5.0));

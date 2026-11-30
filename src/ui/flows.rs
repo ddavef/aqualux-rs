@@ -227,6 +227,7 @@ impl GameApp {
         self.board_cursor = None;
         self.board_cursor_visual = None;
         self.gamepad_hold_swap = None;
+        self.gamepad_trigger_ff_held = false;
         self.blurbs.clear();
         self.leaks.clear();
         self.fireworks.clear();
@@ -290,6 +291,7 @@ impl GameApp {
         self.board_cursor = None;
         self.board_cursor_visual = None;
         self.gamepad_hold_swap = None;
+        self.gamepad_trigger_ff_held = false;
         self.leaks.clear();
         self.fireworks.clear();
         let base_score = self.display_base_score();
@@ -356,6 +358,7 @@ impl GameApp {
         self.board_cursor = None;
         self.board_cursor_visual = None;
         self.gamepad_hold_swap = None;
+        self.gamepad_trigger_ff_held = false;
         self.board_pop_elapsed = None;
         self.board_hide = None;
         self.board_age = 0.0;

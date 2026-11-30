@@ -20,9 +20,9 @@ use sdl3_sys::gamepad::{
     SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, SDL_GAMEPAD_BUTTON_DPAD_UP,
     SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_NORTH,
     SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_START,
-    SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_TYPE_PS5, SDL_Gamepad, SDL_GetGamepadAxis,
-    SDL_GetGamepadButton, SDL_GetGamepads, SDL_GetRealGamepadType, SDL_OpenGamepad,
-    SDL_RumbleGamepad, SDL_SendGamepadEffect, SDL_SetGamepadLED,
+    SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_TYPE_PS5, SDL_Gamepad, SDL_GamepadHasAxis,
+    SDL_GetGamepadAxis, SDL_GetGamepadButton, SDL_GetGamepads, SDL_GetRealGamepadType,
+    SDL_OpenGamepad, SDL_RumbleGamepad, SDL_SendGamepadEffect, SDL_SetGamepadLED,
 };
 use sdl3_sys::hints::{
     SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, SDL_HINT_JOYSTICK_ENHANCED_REPORTS,
@@ -510,6 +510,7 @@ pub struct FeedbackContext {
     pub path_complete: bool,
     pub fast_forward_available: bool,
     pub fast_forward_active: bool,
+    pub fast_forward_triggered: bool,
     pub editor_canvas_active: bool,
     pub has_active_leaks: bool,
     pub summary_trophy: Option<Trophy>,
@@ -689,7 +690,13 @@ impl GamepadFeedback {
                     };
                     (TriggerEffect::Off, vib)
                 } else if ctx.fast_forward_available {
-                    let guard = if ctx.path_complete {
+                    let guard = if ctx.fast_forward_triggered {
+                        TriggerEffect::Weapon {
+                            start_zone: 2,
+                            end_zone: 4,
+                            strength: 2,
+                        }
+                    } else if ctx.path_complete {
                         TriggerEffect::Weapon {
                             start_zone: 2,
                             end_zone: 5,
@@ -1144,6 +1151,7 @@ struct ConnectedPad {
     id: SDL_JoystickID,
     raw: *mut SDL_Gamepad,
     is_dualsense: bool,
+    has_triggers: bool,
     tracker: PadOutputTracker,
 }
 
@@ -1263,6 +1271,14 @@ impl SdlGamepadHost {
 
     fn has_dualsense_pad(&self) -> bool {
         self.pads.iter().any(|p| p.is_dualsense)
+    }
+
+    pub fn has_connected_pad(&self) -> bool {
+        !self.pads.is_empty()
+    }
+
+    pub fn has_triggers(&self) -> bool {
+        self.pads.iter().any(|p| p.has_triggers)
     }
 
     pub fn set_speaker_enabled(&mut self, enabled: bool) {
@@ -1436,10 +1452,13 @@ impl SdlGamepadHost {
         }
         // SAFETY: `raw` is a valid non-null `SDL_Gamepad` handle opened above.
         let is_dualsense = unsafe { SDL_GetRealGamepadType(raw) == SDL_GAMEPAD_TYPE_PS5 };
+        // SAFETY: `raw` is a valid non-null `SDL_Gamepad` handle opened above.
+        let has_triggers = unsafe { SDL_GamepadHasAxis(raw, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) };
         self.pads.push(ConnectedPad {
             id,
             raw,
             is_dualsense,
+            has_triggers,
             tracker: PadOutputTracker::default(),
         });
     }
@@ -1515,6 +1534,7 @@ mod tests {
             path_complete: false,
             fast_forward_available: false,
             fast_forward_active: false,
+            fast_forward_triggered: false,
             editor_canvas_active: false,
             has_active_leaks: false,
             summary_trophy: None,
@@ -2380,6 +2400,18 @@ mod tests {
             }
         );
 
+        // Released mid-flow -> light tactile valve detent Weapon(2, 4, 2).
+        ctx.fast_forward_triggered = true;
+        let mid_flow_detent = fb.update(0.02, ctx);
+        assert_eq!(
+            mid_flow_detent.right_trigger,
+            TriggerEffect::Weapon {
+                start_zone: 2,
+                end_zone: 4,
+                strength: 2
+            }
+        );
+
         // Fast-forward active -> flowing water Vibration; leak active -> stronger vibration.
         ctx.fast_forward_available = false;
         ctx.fast_forward_active = true;
@@ -2940,6 +2972,375 @@ mod tests {
         app.handle_sim_events(vec![crate::game::SimEvent::PlaySfx("SwishSound")], layout);
         assert!(app.audio.take_controller_sfx().is_empty());
         assert_eq!(app.audio.take_sfx_log().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn hold_trigger_fast_forward_speed_timer_frost_portals_and_west_gating() {
+        use crate::game::{PieceShape, PieceType};
+
+        // 1. AppConfig default & legacy JSON compatibility + Options layout placement.
+        let legacy: AppConfig = serde_json::from_str(r#"{"sfx_volume":0.8}"#).unwrap();
+        assert!(legacy.hold_trigger_fast_forward);
+        assert!(AppConfig::default().hold_trigger_fast_forward);
+        for allow_diff in [false, true] {
+            for show_cal in [false, true] {
+                let lay = options_layout_for(allow_diff, show_cal);
+                assert!(((lay.base_y + lay.bh * 0.5) - 300.0).abs() < 0.5);
+                assert!(lay.speaker_y < lay.hold_ff_y && lay.hold_ff_y < lay.win_y);
+            }
+        }
+
+        let Some(path) = asset_file_if_present() else {
+            return;
+        };
+        let bundle = AssetBundle::load_from_path(path).expect("real assets should load");
+        let tmp_dir = std::env::temp_dir().join("aqualux_hold_ff_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut app = GameApp::new_with_custom_dir(bundle, Some(120), Some(&tmp_dir), test_gpu())
+            .expect("init app");
+
+        // Verify opt_hold_ff button + toggle action in Options.
+        app.trigger_action(UiAction::OpenOptions);
+        let btns = build_modal_buttons(
+            app.modals.last().unwrap(),
+            &app.assets,
+            &app.renderer.bank,
+            &app.renderer.fonts,
+            &app.save,
+            app.hdr_available,
+            app.hdr_manual_calibration,
+        );
+        let hold_btn = btns
+            .iter()
+            .find(|b| b.id == "opt_hold_ff" && b.enabled)
+            .unwrap();
+        assert!(hold_btn.rect.contains(
+            options_layout(false).bx + 30.0,
+            options_layout(false).hold_ff_y + 8.0
+        ));
+        assert!(app.save.config.hold_trigger_fast_forward);
+        app.trigger_action(UiAction::ToggleHoldFastForward);
+        assert!(!app.save.config.hold_trigger_fast_forward);
+        app.trigger_action(UiAction::ToggleHoldFastForward);
+        assert!(app.save.config.hold_trigger_fast_forward);
+        app.trigger_action(UiAction::OptionsDone);
+
+        // Helper level with Source (with delay on Medium/Hard), Frosted straight pipe,
+        // Portal pair, and normal pipes (no Drain hit so flow keeps running across checks).
+        let mk_tile =
+            |x: usize, y: usize, shape, piece_type, dir, is_freeze, sec: Option<GameColor>| {
+                TileDef {
+                    x,
+                    y,
+                    shape,
+                    piece_type,
+                    direction: dir,
+                    is_moveable: false,
+                    can_rotate: false,
+                    is_gate: false,
+                    is_freeze,
+                    is_magic: false,
+                    secondary_color: sec,
+                }
+            };
+        let make_test_level = || LevelDef {
+            index: 10,
+            title: "HoldFF".into(),
+            description: String::new(),
+            background_id: "NightHills".into(),
+            liquid_color: GameColor::Blue,
+            start_delay: 4.0,
+            liquid_speed: 3.0,
+            rotater_color: GameColor::Blue,
+            mover_color: GameColor::Green,
+            stationary_color: GameColor::Orange,
+            gate_color: GameColor::Violet,
+            freeze_color: GameColor::White,
+            magic_color: GameColor::Yellow,
+            par_moves: 1,
+            par_pipes: 4,
+            par_time_ms: 10_000,
+            cols: 5,
+            rows: 2,
+            tiles: vec![
+                mk_tile(0, 0, PieceShape::Spigot, PieceType::Source, 3, false, None),
+                mk_tile(
+                    1,
+                    0,
+                    PieceShape::Straight,
+                    PieceType::FrozenPipe,
+                    1,
+                    true,
+                    None,
+                ),
+                mk_tile(
+                    2,
+                    0,
+                    PieceShape::Spigot,
+                    PieceType::Portal,
+                    1,
+                    false,
+                    Some(GameColor::Green),
+                ),
+                mk_tile(
+                    3,
+                    0,
+                    PieceShape::Spigot,
+                    PieceType::Portal,
+                    3,
+                    false,
+                    Some(GameColor::Green),
+                ),
+                mk_tile(4, 0, PieceShape::Elbow, PieceType::Pipe, 2, false, None),
+                mk_tile(0, 1, PieceShape::Block, PieceType::Blocker, 0, false, None),
+                mk_tile(1, 1, PieceShape::Block, PieceType::Blocker, 0, false, None),
+                mk_tile(2, 1, PieceShape::Block, PieceType::Blocker, 0, false, None),
+                mk_tile(3, 1, PieceShape::Block, PieceType::Blocker, 0, false, None),
+                mk_tile(4, 1, PieceShape::Drain, PieceType::Drain, 0, false, None),
+            ],
+            tutorials: Vec::new(),
+        };
+
+        // 2. Hold / release / re-hold across Easy, Medium, Hard + elapsed_ms + West gating + DualSense feel.
+        for diff in [Difficulty::Easy, Difficulty::Medium, Difficulty::Hard] {
+            let mut sim = LevelSim::new(make_test_level(), diff);
+            let _ = sim.start_level();
+            let base_spd = sim.level.liquid_speed * 0.5;
+            assert!((sim.base_speed() - base_spd).abs() < 1e-4);
+            app.campaign_sim = Some(sim);
+            app.screen = Screen::Playing;
+            app.board_pop_elapsed = None;
+            app.hud_anim = crate::ui::hud::HudAnimState::fully_visible();
+            app.sync_gamepad_caps(true, true);
+
+            // West/X is disabled while controller has triggers and hold_trigger_fast_forward is ON.
+            app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::West));
+            app.on_gamepad_event(GamepadEvent::ButtonUp(GamepadButton::West));
+            assert!(!app.campaign_sim.as_ref().unwrap().is_accelerated);
+            assert!(!app.campaign_sim.as_ref().unwrap().fast_forward_triggered);
+
+            // Hold R2 -> speed 120.0, elapsed_ms pauses, DualSense Vibration + FLOW_CHASE.
+            app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::RightTrigger));
+            assert!(app.gamepad_trigger_ff_held);
+            {
+                let s = app.campaign_sim.as_ref().unwrap();
+                assert!(s.is_accelerated);
+                assert!(s.fast_forward_triggered);
+                assert!(!s.fast_forward_latched);
+                assert!((s.current_speed - 120.0).abs() < 1e-4);
+            }
+            app.update(0.02);
+            let fb_held = app.feedback_output();
+            assert!(matches!(
+                fb_held.right_trigger,
+                TriggerEffect::Vibration { .. }
+            ));
+            assert!(fb_held.player_leds != PLAYER_LED_CENTER);
+
+            let t_before_held = app.campaign_sim.as_ref().unwrap().elapsed_ms;
+            app.update(0.05);
+            app.update(0.05);
+            let t_after_held = app.campaign_sim.as_ref().unwrap().elapsed_ms;
+            assert!((t_after_held - t_before_held).abs() < 1e-3);
+
+            // Release R2 -> drops back to base_speed (standard difficulty speed, incl. Easy),
+            // elapsed_ms resumes, DualSense enters light mid-flow detent Weapon(2, 4, 2).
+            app.on_gamepad_event(GamepadEvent::ButtonUp(GamepadButton::RightTrigger));
+            assert!(!app.gamepad_trigger_ff_held);
+            {
+                let s = app.campaign_sim.as_ref().unwrap();
+                assert!(!s.is_accelerated);
+                assert!(s.fast_forward_triggered);
+                assert!(!s.fast_forward_latched);
+                assert!((s.current_speed - base_spd).abs() < 1e-4);
+            }
+            app.update(0.05);
+            app.update(0.05);
+            let t_after_rel = app.campaign_sim.as_ref().unwrap().elapsed_ms;
+            assert!(t_after_rel > t_after_held + 90.0);
+            let fb_rel = app.feedback_output();
+            assert_eq!(
+                fb_rel.right_trigger,
+                TriggerEffect::Weapon {
+                    start_zone: 2,
+                    end_zone: 4,
+                    strength: 2,
+                }
+            );
+
+            // HUD FF button stays enabled after trigger release (until permanently latched).
+            let play_btns = crate::ui::hud::build_playing_buttons(
+                app.campaign_sim.as_ref(),
+                None,
+                false,
+                &app.hud_anim,
+            );
+            assert!(play_btns.iter().any(|b| b.id == "btn_ff" && b.enabled));
+
+            // Re-hold R2 -> back to 120.0 speed & Vibration, elapsed_ms pauses again.
+            app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::RightTrigger));
+            assert!(app.campaign_sim.as_ref().unwrap().is_accelerated);
+            assert!((app.campaign_sim.as_ref().unwrap().current_speed - 120.0).abs() < 1e-4);
+            app.on_gamepad_event(GamepadEvent::ButtonUp(GamepadButton::RightTrigger));
+        }
+
+        // 3. Frosted pipe slowdown overrides while R2 is held and restores when R2 is released.
+        {
+            let mut frost_lvl = make_test_level();
+            frost_lvl.start_delay = 0.0;
+            frost_lvl.liquid_speed = 10.0; // base_speed = 5.0
+            let mut sim = LevelSim::new(frost_lvl, Difficulty::Medium);
+            let _ = sim.start_level();
+            // Advance source to fill into the frosted pipe at (1, 0).
+            for _ in 0..80 {
+                let _ = sim.update(0.1);
+                if sim.tiles[0][1].has_filled {
+                    break;
+                }
+            }
+            assert!(sim.tiles[0][1].has_filled);
+            app.campaign_sim = Some(sim);
+            app.screen = Screen::Playing;
+            app.sync_gamepad_caps(true, true);
+
+            // Start with trigger hold/release once so we measure normal speed through frost pipe.
+            app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::RightTrigger));
+            app.on_gamepad_event(GamepadEvent::ButtonUp(GamepadButton::RightTrigger));
+            let prog0 = app.campaign_sim.as_ref().unwrap().tiles[0][1].fills[0].progress;
+            app.update(0.05);
+            app.update(0.05);
+            let prog_rel = app.campaign_sim.as_ref().unwrap().tiles[0][1].fills[0].progress;
+            let delta_rel = prog_rel - prog0;
+            // Frost divisor = 8000 => rate = (5.0 / 8000.0) * 30 = 0.01875/sec => ~0.001875 per 0.1s.
+            assert!(delta_rel > 0.0 && delta_rel < 0.01);
+
+            // Holding R2 overrides frost slowdown (divisor = 1000, speed = 120 => rate = 3.6/sec).
+            app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::RightTrigger));
+            app.update(0.05);
+            app.update(0.05);
+            let prog_held = app.campaign_sim.as_ref().unwrap().tiles[0][1].fills[0].progress;
+            assert!(prog_held - prog_rel > 0.25);
+
+            // Releasing R2 mid-frost-pipe restores frost slowdown (if still filling).
+            app.on_gamepad_event(GamepadEvent::ButtonUp(GamepadButton::RightTrigger));
+            if !app.campaign_sim.as_ref().unwrap().tiles[0][1].fills[0].completed {
+                let p_before = app.campaign_sim.as_ref().unwrap().tiles[0][1].fills[0].progress;
+                app.update(0.05);
+                let p_after = app.campaign_sim.as_ref().unwrap().tiles[0][1].fills[0].progress;
+                assert!(p_after - p_before < 0.01);
+            }
+        }
+
+        // 4. Portal behavior unchanged: 5s timer before fast-forward triggered, no 5s timer after.
+        {
+            let portal_lvl = |cols: usize| {
+                let mut l = make_test_level();
+                l.cols = cols;
+                l.rows = 1;
+                l.start_delay = 0.0;
+                l.liquid_speed = 20.0;
+                l.tiles = vec![
+                    mk_tile(0, 0, PieceShape::Spigot, PieceType::Source, 3, false, None),
+                    mk_tile(
+                        1,
+                        0,
+                        PieceShape::Spigot,
+                        PieceType::Portal,
+                        1,
+                        false,
+                        Some(GameColor::Green),
+                    ),
+                    mk_tile(
+                        2,
+                        0,
+                        PieceShape::Spigot,
+                        PieceType::Portal,
+                        3,
+                        false,
+                        Some(GameColor::Green),
+                    ),
+                    mk_tile(3, 0, PieceShape::Drain, PieceType::Drain, 1, false, None),
+                ];
+                l
+            };
+
+            let mut sim_untouched = LevelSim::new(portal_lvl(4), Difficulty::Medium);
+            let _ = sim_untouched.start_level();
+            for _ in 0..120 {
+                let _ = sim_untouched.update(0.1);
+                if sim_untouched.tiles[0][2].timer.is_some() {
+                    break;
+                }
+            }
+            assert!(sim_untouched.tiles[0][2].timer.is_some());
+
+            // With hold-trigger triggered and then released before portal entry, portal still flows immediately.
+            let mut sim_rel = LevelSim::new(portal_lvl(4), Difficulty::Medium);
+            let _ = sim_rel.start_level();
+            let _ = sim_rel.set_trigger_fast_forward(true);
+            let _ = sim_rel.set_trigger_fast_forward(false);
+            assert!(!sim_rel.is_accelerated && sim_rel.fast_forward_triggered);
+            for _ in 0..120 {
+                let _ = sim_rel.update(0.1);
+                if sim_rel.tiles[0][2].has_filled {
+                    break;
+                }
+            }
+            assert!(sim_rel.tiles[0][2].has_filled);
+            assert!(sim_rel.tiles[0][2].timer.is_none());
+        }
+
+        // 5. West fallback when pad lacks triggers, and latch mode when hold option is OFF.
+        {
+            let mut l = make_test_level();
+            l.start_delay = 0.0;
+            app.campaign_sim = Some(LevelSim::new(l.clone(), Difficulty::Medium));
+            let _ = app.campaign_sim.as_mut().unwrap().start_level();
+            app.screen = Screen::Playing;
+            app.sync_gamepad_caps(true, false); // triggerless pad
+            app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::West));
+            assert!(app.campaign_sim.as_ref().unwrap().fast_forward_latched);
+            assert!(app.campaign_sim.as_ref().unwrap().is_accelerated);
+
+            // Turn hold option OFF with trigger-capable pad -> both R2 (even after release) and West latch.
+            app.save.config.hold_trigger_fast_forward = false;
+            app.sync_gamepad_caps(true, true);
+            app.campaign_sim = Some(LevelSim::new(l.clone(), Difficulty::Medium));
+            let _ = app.campaign_sim.as_mut().unwrap().start_level();
+            app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::RightTrigger));
+            app.on_gamepad_event(GamepadEvent::ButtonUp(GamepadButton::RightTrigger));
+            assert!(app.campaign_sim.as_ref().unwrap().fast_forward_latched);
+            assert!(app.campaign_sim.as_ref().unwrap().is_accelerated);
+
+            app.campaign_sim = Some(LevelSim::new(l, Difficulty::Medium));
+            let _ = app.campaign_sim.as_mut().unwrap().start_level();
+            app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::West));
+            assert!(app.campaign_sim.as_ref().unwrap().fast_forward_latched);
+            assert!(app.campaign_sim.as_ref().unwrap().is_accelerated);
+        }
+
+        // 6. Safety cutoffs: PauseGame, focus loss, and pad disconnect release held trigger FF.
+        app.save.config.hold_trigger_fast_forward = true;
+        app.sync_gamepad_caps(true, true);
+        for cutoff in 0..3 {
+            let mut l = make_test_level();
+            l.start_delay = 0.0;
+            app.campaign_sim = Some(LevelSim::new(l, Difficulty::Medium));
+            let _ = app.campaign_sim.as_mut().unwrap().start_level();
+            app.screen = Screen::Playing;
+            app.set_window_focused(true);
+            app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::RightTrigger));
+            assert!(app.campaign_sim.as_ref().unwrap().is_accelerated);
+            match cutoff {
+                0 => app.trigger_action(UiAction::PauseGame),
+                1 => app.set_window_focused(false),
+                _ => app.sync_gamepad_caps(false, false),
+            }
+            assert!(!app.gamepad_trigger_ff_held);
+            assert!(!app.campaign_sim.as_ref().unwrap().is_accelerated);
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

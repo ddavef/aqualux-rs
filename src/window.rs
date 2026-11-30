@@ -469,9 +469,11 @@ impl ApplicationHandler for Runner {
                     let evs = gp.poll_input(dt, self.window_focused);
                     gp.set_speaker_enabled(app.save.config.controller_speaker);
                     app.audio.controller_speaker_active = gp.has_dualsense_speaker();
+                    app.sync_gamepad_caps(gp.has_connected_pad(), gp.has_triggers());
                     evs
                 } else {
                     app.audio.controller_speaker_active = false;
+                    app.sync_gamepad_caps(false, false);
                     Vec::new()
                 };
                 for ev in gp_events {

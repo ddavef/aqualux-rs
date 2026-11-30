@@ -210,6 +210,7 @@ pub enum UiAction {
     ToggleColorBlind,
     ToggleRumble,
     ToggleControllerSpeaker,
+    ToggleHoldFastForward,
     ToggleWindowed,
     ToggleHdr,
     SetHdrPaperWhite(f32),

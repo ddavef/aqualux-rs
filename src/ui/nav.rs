@@ -605,6 +605,7 @@ impl GameApp {
                         "opt_cb",
                         "opt_rumble",
                         "opt_speaker",
+                        "opt_hold_ff",
                         "opt_win",
                         "opt_hdr",
                     ] {

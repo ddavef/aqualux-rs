@@ -254,7 +254,7 @@ pub fn build_playing_buttons(
                 enabled: clickable,
                 hover_sfx: None,
             });
-            if !cs.is_accelerated {
+            if !cs.fast_forward_latched && !cs.is_accelerated {
                 out.push(UiButton {
                     id: "btn_ff",
                     rect: Rect::new(70.0, 545.0, 50.0, 50.0),
@@ -365,6 +365,7 @@ pub fn render_campaign_hud(
             && sim.is_started
             && !sim.finished
             && !sim.is_accelerated
+            && !sim.fast_forward_triggered
             && sim.path_complete
             && sim.level.index <= 4
             && let Some(ff_age) = ff_hint_age

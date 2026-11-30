@@ -36,6 +36,8 @@ pub struct LevelSim {
     pub is_started: bool,
     pub is_paused: bool,
     pub is_accelerated: bool,
+    pub fast_forward_triggered: bool,
+    pub fast_forward_latched: bool,
     pub finished: bool,
     pub won: Option<bool>,
     pub elapsed_ms: f32,
@@ -69,6 +71,8 @@ impl LevelSim {
             is_started: false,
             is_paused: false,
             is_accelerated: false,
+            fast_forward_triggered: false,
+            fast_forward_latched: false,
             finished: false,
             won: None,
             elapsed_ms: 0.0,
@@ -186,16 +190,11 @@ impl LevelSim {
         }
     }
 
-    pub fn fast_forward(&mut self) -> Vec<SimEvent> {
-        let mut events = Vec::new();
-        if self.is_paused || self.finished || !self.is_started {
-            return events;
-        }
-        self.is_accelerated = true;
-        self.current_speed = 120.0;
+    pub fn base_speed(&self) -> f32 {
+        self.level.liquid_speed * 0.5
+    }
 
-        self.start_source_fill(&mut events);
-
+    fn flush_active_fills_and_portals(&mut self) {
         for row in &mut self.tiles {
             for tile in row {
                 for pass in &mut tile.fills {
@@ -213,7 +212,49 @@ impl LevelSim {
                 }
             }
         }
+    }
+
+    pub fn fast_forward(&mut self) -> Vec<SimEvent> {
+        let mut events = Vec::new();
+        if self.is_paused || self.finished || !self.is_started {
+            return events;
+        }
+        self.is_accelerated = true;
+        self.fast_forward_triggered = true;
+        self.fast_forward_latched = true;
+        self.current_speed = 120.0;
+
+        self.start_source_fill(&mut events);
+        self.flush_active_fills_and_portals();
         events
+    }
+
+    pub fn set_trigger_fast_forward(&mut self, held: bool) -> Vec<SimEvent> {
+        let mut events = Vec::new();
+        if held {
+            if self.is_paused
+                || self.finished
+                || !self.is_started
+                || self.active_tutorial().is_some()
+            {
+                return events;
+            }
+            self.is_accelerated = true;
+            self.fast_forward_triggered = true;
+            self.current_speed = 120.0;
+            self.start_source_fill(&mut events);
+            self.flush_active_fills_and_portals();
+        } else {
+            self.release_trigger_fast_forward();
+        }
+        events
+    }
+
+    pub fn release_trigger_fast_forward(&mut self) {
+        if !self.fast_forward_latched && self.is_accelerated && !self.finished && self.is_started {
+            self.is_accelerated = false;
+            self.current_speed = self.base_speed();
+        }
     }
 
     pub fn click_tile(&mut self, tx: usize, ty: usize) -> Vec<SimEvent> {

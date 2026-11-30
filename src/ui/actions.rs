@@ -24,6 +24,7 @@ impl GameApp {
                 | UiAction::ToggleColorBlind
                 | UiAction::ToggleRumble
                 | UiAction::ToggleControllerSpeaker
+                | UiAction::ToggleHoldFastForward
                 | UiAction::ToggleWindowed
                 | UiAction::ToggleHdr
                 | UiAction::SetHdrPaperWhite(_)
@@ -272,6 +273,7 @@ impl GameApp {
             }
 
             UiAction::PauseGame => {
+                self.release_gamepad_trigger_ff();
                 if let Some(s) = &mut self.campaign_sim {
                     s.is_paused = true;
                 }
@@ -293,7 +295,10 @@ impl GameApp {
                 self.hud_anim.show_overlay();
                 if !self.is_board_busy()
                     && !self.hud_tutorial_active
-                    && !self.campaign_sim.as_ref().is_some_and(|s| s.is_accelerated)
+                    && !self
+                        .campaign_sim
+                        .as_ref()
+                        .is_some_and(|s| s.fast_forward_latched || s.is_accelerated)
                 {
                     self.hud_anim.show_action_buttons();
                 }
@@ -308,6 +313,7 @@ impl GameApp {
                 }
             }
             UiAction::FastForward => {
+                self.gamepad_trigger_ff_held = false;
                 self.hud_anim.hide_action_buttons();
                 self.dispatch_campaign_sim(|s| s.fast_forward());
             }
@@ -408,6 +414,11 @@ impl GameApp {
                 } else {
                     let _ = self.audio.take_controller_sfx();
                 }
+            }
+            UiAction::ToggleHoldFastForward => {
+                self.save.config.hold_trigger_fast_forward =
+                    !self.save.config.hold_trigger_fast_forward;
+                self.release_gamepad_trigger_ff();
             }
             UiAction::ToggleWindowed => {
                 if let Some(f) = &mut self.options_pending_fullscreen {
@@ -542,7 +553,7 @@ impl GameApp {
         self.audio.play_sfx_delayed("SwapTwoSound", 0.4, 1.0);
     }
 
-    fn dispatch_campaign_sim(
+    pub(crate) fn dispatch_campaign_sim(
         &mut self,
         f: impl FnOnce(&mut crate::game::LevelSim) -> Vec<crate::game::SimEvent>,
     ) {

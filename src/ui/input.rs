@@ -478,6 +478,8 @@ impl GameApp {
             if matches!(event, GamepadEvent::ButtonUp(GamepadButton::South)) {
                 self.gamepad_hold_swap = None;
                 self.finish_gamepad_editor_stroke();
+            } else if matches!(event, GamepadEvent::ButtonUp(GamepadButton::RightTrigger)) {
+                self.release_gamepad_trigger_ff();
             }
             return;
         }
@@ -485,6 +487,9 @@ impl GameApp {
             GamepadEvent::ButtonUp(GamepadButton::South) => {
                 self.gamepad_hold_swap = None;
                 self.finish_gamepad_editor_stroke();
+            }
+            GamepadEvent::ButtonUp(GamepadButton::RightTrigger) => {
+                self.release_gamepad_trigger_ff();
             }
             GamepadEvent::ButtonUp(_) => {}
             _ if self.screen == Screen::Editor => {
@@ -715,13 +720,34 @@ impl GameApp {
                     self.trigger_action(UiAction::PauseGame);
                 }
             }
-            GamepadEvent::ButtonDown(GamepadButton::West | GamepadButton::RightTrigger) => {
-                if self.campaign_sim.as_ref().is_some_and(|s| {
+            GamepadEvent::ButtonDown(GamepadButton::RightTrigger) => {
+                let can_ff = self.campaign_sim.as_ref().is_some_and(|s| {
                     s.is_started
                         && !s.finished
-                        && !s.is_accelerated
+                        && !s.fast_forward_latched
                         && s.active_tutorial().is_none()
-                }) {
+                });
+                if can_ff {
+                    if self.save.config.hold_trigger_fast_forward {
+                        self.gamepad_trigger_ff_held = true;
+                        self.dispatch_campaign_sim(|s| s.set_trigger_fast_forward(true));
+                    } else if !self.campaign_sim.as_ref().is_some_and(|s| s.is_accelerated) {
+                        self.trigger_action(UiAction::FastForward);
+                    }
+                }
+            }
+            GamepadEvent::ButtonDown(GamepadButton::West) => {
+                let allow_west_ff =
+                    !self.save.config.hold_trigger_fast_forward || !self.gamepad_has_triggers;
+                if allow_west_ff
+                    && self.campaign_sim.as_ref().is_some_and(|s| {
+                        s.is_started
+                            && !s.finished
+                            && !s.fast_forward_latched
+                            && !s.is_accelerated
+                            && s.active_tutorial().is_none()
+                    })
+                {
                     self.trigger_action(UiAction::FastForward);
                 }
             }

@@ -298,6 +298,7 @@ pub struct AppConfig {
     pub target_fps: u32,
     pub rumble: bool,
     pub controller_speaker: bool,
+    pub hold_trigger_fast_forward: bool,
 }
 
 impl Default for AppConfig {
@@ -313,6 +314,7 @@ impl Default for AppConfig {
             target_fps: 120,
             rumble: true,
             controller_speaker: true,
+            hold_trigger_fast_forward: true,
         }
     }
 }

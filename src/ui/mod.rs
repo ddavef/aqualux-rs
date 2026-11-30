@@ -189,6 +189,8 @@ pub struct GameApp {
     pub(crate) board_cursor: Option<(usize, usize)>,
     pub(crate) board_cursor_visual: Option<BoardCursorVisual>,
     pub(crate) gamepad_hold_swap: Option<(usize, usize)>,
+    pub(crate) gamepad_has_triggers: bool,
+    pub(crate) gamepad_trigger_ff_held: bool,
     pub(crate) ui_focus: Option<UiFocusState>,
     pub(crate) last_floating_focus: Option<(Screen, &'static str, crate::render::Rect)>,
     pub(crate) editor_gamepad_zone: EditorGamepadZone,
@@ -310,6 +312,8 @@ impl GameApp {
             board_cursor: None,
             board_cursor_visual: None,
             gamepad_hold_swap: None,
+            gamepad_has_triggers: false,
+            gamepad_trigger_ff_held: false,
             ui_focus: None,
             last_floating_focus: None,
             editor_gamepad_zone: EditorGamepadZone::Canvas,
@@ -353,7 +357,24 @@ impl GameApp {
             self.gamepad_hold_swap = None;
             self.gamepad_editor_painting = false;
             self.editor_mouse_up();
+            self.release_gamepad_trigger_ff();
             self.feedback.on_focus_lost();
+        }
+    }
+
+    pub fn sync_gamepad_caps(&mut self, connected: bool, has_triggers: bool) {
+        self.gamepad_has_triggers = has_triggers;
+        if !connected {
+            self.release_gamepad_trigger_ff();
+        }
+    }
+
+    pub(crate) fn release_gamepad_trigger_ff(&mut self) {
+        if self.gamepad_trigger_ff_held {
+            self.gamepad_trigger_ff_held = false;
+            if let Some(sim) = &mut self.campaign_sim {
+                sim.release_trigger_fast_forward();
+            }
         }
     }
 
@@ -362,6 +383,7 @@ impl GameApp {
     }
 
     pub(crate) fn push_modal(&mut self, modal: ModalState) {
+        self.release_gamepad_trigger_ff();
         self.modal_ages.resize(self.modals.len(), 1.0);
         self.modals.push(modal);
         self.modal_ages.push(0.0);
@@ -501,7 +523,11 @@ impl GameApp {
             && !modal_open
             && !self.is_board_busy()
             && self.campaign_sim.as_ref().is_some_and(|s| {
-                s.is_started && !s.finished && !s.is_accelerated && s.active_tutorial().is_none()
+                s.is_started
+                    && !s.finished
+                    && !s.is_accelerated
+                    && !s.fast_forward_latched
+                    && s.active_tutorial().is_none()
             });
         let fast_forward_active = self.screen == Screen::Playing
             && !modal_open
@@ -509,6 +535,12 @@ impl GameApp {
                 .campaign_sim
                 .as_ref()
                 .is_some_and(|s| s.is_started && !s.finished && s.is_accelerated);
+        let fast_forward_triggered = self.screen == Screen::Playing
+            && !modal_open
+            && self
+                .campaign_sim
+                .as_ref()
+                .is_some_and(|s| s.is_started && !s.finished && s.fast_forward_triggered);
         let editor_canvas_active = self.screen == Screen::Editor
             && !modal_open
             && self.editor_gamepad_zone == EditorGamepadZone::Canvas
@@ -537,6 +569,7 @@ impl GameApp {
                 path_complete,
                 fast_forward_available,
                 fast_forward_active,
+                fast_forward_triggered,
                 editor_canvas_active,
                 has_active_leaks: !self.leaks.is_empty(),
                 summary_trophy,
@@ -792,6 +825,7 @@ impl GameApp {
                     s.is_started
                         && !s.finished
                         && !s.is_accelerated
+                        && !s.fast_forward_triggered
                         && s.active_tutorial().is_none()
                         && s.path_complete
                         && s.level.index <= 4
