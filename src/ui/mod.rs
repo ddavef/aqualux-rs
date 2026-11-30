@@ -453,6 +453,7 @@ impl GameApp {
     }
 
     fn update_gamepad_feedback(&mut self, dt: f32) {
+        let modal_open = !self.modals.is_empty();
         let liquid_color = match self.screen {
             Screen::Playing => self.campaign_sim.as_ref().map(|s| s.level.liquid_color),
             Screen::MatchPlaying => self.match_sim.as_ref().map(|m| m.level.liquid_color),
@@ -465,8 +466,9 @@ impl GameApp {
         };
         let mut countdown_urgent = false;
         let mut countdown_warning_red = false;
+        let mut countdown_remaining_secs: Option<f32> = None;
         if self.screen == Screen::Playing
-            && self.modals.is_empty()
+            && !modal_open
             && let Some(sim) = &self.campaign_sim
         {
             for row in &sim.tiles {
@@ -478,10 +480,38 @@ impl GameApp {
                     {
                         countdown_urgent = true;
                         countdown_warning_red |= t.warning_red;
+                        if t.remaining > 0.0 {
+                            countdown_remaining_secs = Some(match countdown_remaining_secs {
+                                Some(cur) => cur.min(t.remaining),
+                                None => t.remaining,
+                            });
+                        }
                     }
                 }
             }
         }
+        let path_complete = self.screen == Screen::Playing
+            && !modal_open
+            && self
+                .campaign_sim
+                .as_ref()
+                .is_some_and(|s| s.is_started && !s.finished && s.path_complete);
+        let fast_forward_available = self.screen == Screen::Playing
+            && !modal_open
+            && !self.is_board_busy()
+            && self.campaign_sim.as_ref().is_some_and(|s| {
+                s.is_started && !s.finished && !s.is_accelerated && s.active_tutorial().is_none()
+            });
+        let fast_forward_active = self.screen == Screen::Playing
+            && !modal_open
+            && self
+                .campaign_sim
+                .as_ref()
+                .is_some_and(|s| s.is_started && !s.finished && s.is_accelerated);
+        let editor_canvas_active = self.screen == Screen::Editor
+            && !modal_open
+            && self.editor_gamepad_zone == EditorGamepadZone::Canvas
+            && self.editor.is_some();
         let summary_trophy = if self.screen == Screen::Summary {
             self.summary_state.as_ref().map(|s| s.result.trophy)
         } else {
@@ -498,9 +528,15 @@ impl GameApp {
                 screen: self.screen,
                 window_focused: self.window_focused,
                 rumble_enabled: self.save.config.rumble,
+                modal_open,
                 liquid_color,
                 countdown_warning_red,
                 countdown_urgent,
+                countdown_remaining_secs,
+                path_complete,
+                fast_forward_available,
+                fast_forward_active,
+                editor_canvas_active,
                 has_active_leaks: !self.leaks.is_empty(),
                 summary_trophy,
                 champion_ultralux,

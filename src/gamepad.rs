@@ -12,11 +12,13 @@ use sdl3_sys::gamepad::{
     SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, SDL_GAMEPAD_BUTTON_DPAD_UP,
     SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_NORTH,
     SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_START,
-    SDL_GAMEPAD_BUTTON_WEST, SDL_Gamepad, SDL_GetGamepadAxis, SDL_GetGamepadButton,
-    SDL_GetGamepads, SDL_OpenGamepad, SDL_RumbleGamepad, SDL_SetGamepadLED,
+    SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_TYPE_PS5, SDL_Gamepad, SDL_GetGamepadAxis,
+    SDL_GetGamepadButton, SDL_GetGamepads, SDL_GetRealGamepadType, SDL_OpenGamepad,
+    SDL_RumbleGamepad, SDL_SendGamepadEffect, SDL_SetGamepadLED,
 };
 use sdl3_sys::hints::{
-    SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, SDL_HINT_JOYSTICK_ENHANCED_REPORTS, SDL_SetHint,
+    SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, SDL_HINT_JOYSTICK_ENHANCED_REPORTS,
+    SDL_HINT_JOYSTICK_HIDAPI_PS5_PLAYER_LED, SDL_SetHint,
 };
 use sdl3_sys::init::{SDL_INIT_GAMEPAD, SDL_InitSubSystem, SDL_QuitSubSystem};
 use sdl3_sys::joystick::SDL_JoystickID;
@@ -27,6 +29,16 @@ const LED_UPDATE_INTERVAL_SECS: f32 = 0.033;
 const RUMBLE_REFRESH_INTERVAL_SECS: f32 = 0.040;
 const RUMBLE_SAFETY_TIMEOUT_MS: u32 = 180;
 const RUMBLE_CHANGE_THRESHOLD: u16 = 2000;
+const DS5_PLAYER_LED_INTERVAL_SECS: f32 = 0.050;
+const DS5_PLAYER_LED_REFRESH_SECS: f32 = 2.0;
+const PLAYER_LED_OFF: u8 = 0x00;
+const PLAYER_LED_CENTER: u8 = 0x04;
+const PLAYER_LED_TWO: u8 = 0x0A;
+const PLAYER_LED_THREE: u8 = 0x15;
+const PLAYER_LED_BEACON: u8 = 0x0E;
+const PLAYER_LED_WINGS: u8 = 0x1B;
+const PLAYER_LED_ALL: u8 = 0x1F;
+const PLAYER_LED_INSTANT_BIT: u8 = 0x20;
 const STICK_ENGAGE: f32 = 0.45;
 const STICK_RELEASE: f32 = 0.28;
 const TRIGGER_PRESS: f32 = 0.50;
@@ -250,11 +262,163 @@ impl GamepadInputTracker {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TriggerEffect {
+    /// Fully disengaged, actuator retracted (`0x05`).
+    #[default]
+    Off,
+    /// Continuous hydraulic resistance (`0x01`, start 0..=255, force 0..=255).
+    #[allow(dead_code)]
+    Continuous { start_pos: u8, force: u8 },
+    /// Official DualSense Weapon / mechanical snap detent (`0x25`, start 2..=7, end start+1..=8, strength 1..=8).
+    Weapon {
+        start_zone: u8,
+        end_zone: u8,
+        strength: u8,
+    },
+    /// Active vibration (`0x06`, frequency_hz, amplitude 0..=63, start_pos 0..=255).
+    Vibration {
+        frequency_hz: u8,
+        amplitude: u8,
+        start_pos: u8,
+    },
+}
+
+impl TriggerEffect {
+    /// Encodes this trigger effect into DualSense's 11-byte HID trigger effect block.
+    pub fn to_ds5_bytes(self) -> [u8; 11] {
+        match self {
+            Self::Off => [0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            Self::Continuous { start_pos, force } => {
+                [0x01, start_pos, force, 0, 0, 0, 0, 0, 0, 0, 0]
+            }
+            Self::Weapon {
+                start_zone,
+                end_zone,
+                strength,
+            } => {
+                let start = start_zone.clamp(2, 7);
+                let end = end_zone.clamp(start + 1, 8);
+                let s = (strength.clamp(1, 8) - 1) & 0x07;
+                let zones: u16 = (1u16 << start) | (1u16 << end);
+                [
+                    0x25,
+                    (zones & 0xFF) as u8,
+                    ((zones >> 8) & 0xFF) as u8,
+                    s,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]
+            }
+            Self::Vibration {
+                frequency_hz,
+                amplitude,
+                start_pos,
+            } => [
+                0x06,
+                frequency_hz,
+                amplitude.min(63),
+                start_pos,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+        }
+    }
+}
+
+/// 47-byte payload matching SDL3's `DS5EffectsState_t` layout for `SDL_SendGamepadEffect`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ds5EffectsState {
+    pub enable_bits1: u8,
+    pub enable_bits2: u8,
+    pub rumble_right: u8,
+    pub rumble_left: u8,
+    pub headphone_volume: u8,
+    pub speaker_volume: u8,
+    pub microphone_volume: u8,
+    pub audio_enable_bits: u8,
+    pub mic_light_mode: u8,
+    pub audio_mute_bits: u8,
+    pub right_trigger_effect: [u8; 11],
+    pub left_trigger_effect: [u8; 11],
+    pub unknown1: [u8; 6],
+    pub enable_bits3: u8,
+    pub unknown2: [u8; 2],
+    pub led_anim: u8,
+    pub led_brightness: u8,
+    pub pad_lights: u8,
+    pub led_red: u8,
+    pub led_green: u8,
+    pub led_blue: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<Ds5EffectsState>() == 47);
+
+impl Ds5EffectsState {
+    /// Builds a DualSense effects delta without touching rumble or RGB lightbar flags.
+    pub fn from_delta(
+        left: Option<TriggerEffect>,
+        right: Option<TriggerEffect>,
+        player_leds: Option<u8>,
+    ) -> Option<Self> {
+        let mut s = Self {
+            enable_bits1: 0,
+            enable_bits2: 0,
+            rumble_right: 0,
+            rumble_left: 0,
+            headphone_volume: 0,
+            speaker_volume: 0,
+            microphone_volume: 0,
+            audio_enable_bits: 0,
+            mic_light_mode: 0,
+            audio_mute_bits: 0,
+            right_trigger_effect: [0; 11],
+            left_trigger_effect: [0; 11],
+            unknown1: [0; 6],
+            enable_bits3: 0,
+            unknown2: [0; 2],
+            led_anim: 0,
+            led_brightness: 0,
+            pad_lights: 0,
+            led_red: 0,
+            led_green: 0,
+            led_blue: 0,
+        };
+        if let Some(rt) = right {
+            s.enable_bits1 |= 0x04;
+            s.right_trigger_effect = rt.to_ds5_bytes();
+        }
+        if let Some(lt) = left {
+            s.enable_bits1 |= 0x08;
+            s.left_trigger_effect = lt.to_ds5_bytes();
+        }
+        if let Some(mask) = player_leds {
+            s.enable_bits2 |= 0x10;
+            s.pad_lights = (mask & PLAYER_LED_ALL) | PLAYER_LED_INSTANT_BIT;
+        }
+        (s.enable_bits1 != 0 || s.enable_bits2 != 0).then_some(s)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FeedbackOutput {
     pub led_rgb: (u8, u8, u8),
     pub rumble_low: u16,
     pub rumble_high: u16,
+    pub left_trigger: TriggerEffect,
+    pub right_trigger: TriggerEffect,
+    pub player_leds: u8,
 }
 
 impl Default for FeedbackOutput {
@@ -267,6 +431,9 @@ impl Default for FeedbackOutput {
             ),
             rumble_low: 0,
             rumble_high: 0,
+            left_trigger: TriggerEffect::Off,
+            right_trigger: TriggerEffect::Off,
+            player_leds: PLAYER_LED_CENTER,
         }
     }
 }
@@ -276,9 +443,15 @@ pub struct FeedbackContext {
     pub screen: Screen,
     pub window_focused: bool,
     pub rumble_enabled: bool,
+    pub modal_open: bool,
     pub liquid_color: Option<GameColor>,
     pub countdown_warning_red: bool,
     pub countdown_urgent: bool,
+    pub countdown_remaining_secs: Option<f32>,
+    pub path_complete: bool,
+    pub fast_forward_available: bool,
+    pub fast_forward_active: bool,
+    pub editor_canvas_active: bool,
     pub has_active_leaks: bool,
     pub summary_trophy: Option<Trophy>,
     pub champion_ultralux: bool,
@@ -379,6 +552,9 @@ impl GamepadFeedback {
         self.pulse = None;
         self.last_output.rumble_low = 0;
         self.last_output.rumble_high = 0;
+        self.last_output.left_trigger = TriggerEffect::Off;
+        self.last_output.right_trigger = TriggerEffect::Off;
+        self.last_output.player_leds = PLAYER_LED_OFF;
         if !self.focus_dimmed {
             self.focus_dimmed = true;
             self.led_rgb = scale_rgb(self.led_rgb, 0.20);
@@ -418,13 +594,121 @@ impl GamepadFeedback {
         }
 
         let (rumble_low, rumble_high) = self.compute_rumble(dt, &ctx);
+        let (left_trigger, right_trigger) = self.compute_triggers(&ctx);
+        let player_leds = self.compute_player_leds(&ctx);
         let out = FeedbackOutput {
             led_rgb: to_u8_rgb(self.led_rgb),
             rumble_low,
             rumble_high,
+            left_trigger,
+            right_trigger,
+            player_leds,
         };
         self.last_output = out;
         out
+    }
+
+    fn compute_triggers(&self, ctx: &FeedbackContext) -> (TriggerEffect, TriggerEffect) {
+        if !ctx.rumble_enabled || !ctx.window_focused || ctx.modal_open {
+            return (TriggerEffect::Off, TriggerEffect::Off);
+        }
+        match ctx.screen {
+            Screen::Playing => {
+                if ctx.fast_forward_active {
+                    let vib = if ctx.has_active_leaks {
+                        TriggerEffect::Vibration {
+                            frequency_hz: 16,
+                            amplitude: 42,
+                            start_pos: 10,
+                        }
+                    } else {
+                        TriggerEffect::Vibration {
+                            frequency_hz: 24,
+                            amplitude: 22,
+                            start_pos: 20,
+                        }
+                    };
+                    (TriggerEffect::Off, vib)
+                } else if ctx.fast_forward_available {
+                    let guard = if ctx.path_complete {
+                        TriggerEffect::Weapon {
+                            start_zone: 2,
+                            end_zone: 5,
+                            strength: 4,
+                        }
+                    } else {
+                        TriggerEffect::Weapon {
+                            start_zone: 2,
+                            end_zone: 6,
+                            strength: 6,
+                        }
+                    };
+                    (TriggerEffect::Off, guard)
+                } else {
+                    (TriggerEffect::Off, TriggerEffect::Off)
+                }
+            }
+            Screen::Editor if ctx.editor_canvas_active => {
+                let detent = TriggerEffect::Weapon {
+                    start_zone: 2,
+                    end_zone: 5,
+                    strength: 4,
+                };
+                (detent, detent)
+            }
+            _ => (TriggerEffect::Off, TriggerEffect::Off),
+        }
+    }
+
+    fn compute_player_leds(&self, ctx: &FeedbackContext) -> u8 {
+        if !ctx.window_focused {
+            return PLAYER_LED_OFF;
+        }
+        match ctx.screen {
+            Screen::Playing if !ctx.modal_open => {
+                if ctx.has_active_leaks {
+                    if ((self.time * 6.0) as u32).is_multiple_of(2) {
+                        PLAYER_LED_WINGS
+                    } else {
+                        PLAYER_LED_CENTER
+                    }
+                } else if let Some(rem) = ctx.countdown_remaining_secs
+                    && rem > 0.0
+                    && rem <= 3.0
+                {
+                    if rem > 2.0 {
+                        PLAYER_LED_THREE
+                    } else if rem > 1.0 {
+                        PLAYER_LED_TWO
+                    } else {
+                        PLAYER_LED_CENTER
+                    }
+                } else if ctx.fast_forward_active {
+                    const FLOW_CHASE: [u8; 6] = [0x01, 0x03, 0x06, 0x0C, 0x18, 0x10];
+                    FLOW_CHASE[((self.time * 10.0) as usize) % FLOW_CHASE.len()]
+                } else if ctx.path_complete {
+                    if ((self.time * 1.6) as u32).is_multiple_of(2) {
+                        PLAYER_LED_BEACON
+                    } else {
+                        PLAYER_LED_CENTER
+                    }
+                } else {
+                    PLAYER_LED_CENTER
+                }
+            }
+            Screen::Summary => match ctx.summary_trophy {
+                Some(Trophy::Platinum) => PLAYER_LED_ALL,
+                Some(Trophy::Gold) => PLAYER_LED_THREE,
+                Some(Trophy::Silver) => PLAYER_LED_TWO,
+                Some(Trophy::Bronze) => PLAYER_LED_CENTER,
+                Some(Trophy::None) | None => PLAYER_LED_OFF,
+            },
+            Screen::Champion => {
+                const CHAMP_WAVE: [u8; 6] = [0x04, 0x0E, 0x1F, 0x1B, 0x11, 0x0A];
+                CHAMP_WAVE[((self.time * 4.0) as usize) % CHAMP_WAVE.len()]
+            }
+            _ => PLAYER_LED_CENTER,
+        }
     }
 
     fn trigger_pulse(&mut self, low: f32, high: f32, dur: f32) {
@@ -573,6 +857,10 @@ struct PadOutputTracker {
     led_elapsed: f32,
     last_rumble: (u16, u16),
     rumble_elapsed: f32,
+    last_left_trigger: Option<TriggerEffect>,
+    last_right_trigger: Option<TriggerEffect>,
+    last_player_leds: Option<u8>,
+    player_led_elapsed: f32,
 }
 
 impl PadOutputTracker {
@@ -613,6 +901,44 @@ impl PadOutputTracker {
         None
     }
 
+    fn next_ds5_effect_update(
+        &mut self,
+        dt: f32,
+        left: TriggerEffect,
+        right: TriggerEffect,
+        player_leds: u8,
+    ) -> Option<Ds5EffectsState> {
+        let player_leds = player_leds & PLAYER_LED_ALL;
+        self.player_led_elapsed += dt.max(0.0);
+
+        let send_left = (self.last_left_trigger != Some(left)).then_some(left);
+        let send_right = (self.last_right_trigger != Some(right)).then_some(right);
+        let trigger_changed = send_left.is_some() || send_right.is_some();
+        let led_changed = self.last_player_leds != Some(player_leds);
+
+        let send_leds = if self.last_player_leds.is_none()
+            || (led_changed
+                && (trigger_changed || self.player_led_elapsed >= DS5_PLAYER_LED_INTERVAL_SECS))
+            || self.player_led_elapsed >= DS5_PLAYER_LED_REFRESH_SECS
+        {
+            Some(player_leds)
+        } else {
+            None
+        };
+
+        if let Some(lt) = send_left {
+            self.last_left_trigger = Some(lt);
+        }
+        if let Some(rt) = send_right {
+            self.last_right_trigger = Some(rt);
+        }
+        if let Some(mask) = send_leds {
+            self.last_player_leds = Some(mask);
+            self.player_led_elapsed = 0.0;
+        }
+        Ds5EffectsState::from_delta(send_left, send_right, send_leds)
+    }
+
     fn reset_rumble(&mut self) {
         self.last_rumble = (0, 0);
         self.rumble_elapsed = 0.0;
@@ -622,6 +948,7 @@ impl PadOutputTracker {
 struct ConnectedPad {
     id: SDL_JoystickID,
     raw: *mut SDL_Gamepad,
+    is_dualsense: bool,
     tracker: PadOutputTracker,
 }
 
@@ -637,6 +964,7 @@ impl SdlGamepadHost {
         unsafe {
             SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, c"1".as_ptr());
             SDL_SetHint(SDL_HINT_JOYSTICK_ENHANCED_REPORTS, c"1".as_ptr());
+            SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5_PLAYER_LED, c"0".as_ptr());
             if !SDL_InitSubSystem(SDL_INIT_GAMEPAD) {
                 return None;
             }
@@ -718,6 +1046,17 @@ impl SdlGamepadHost {
         }
     }
 
+    fn send_ds5_effect(raw: *mut SDL_Gamepad, state: &Ds5EffectsState) {
+        // SAFETY: `raw` is a valid opened `SDL_Gamepad` handle and `state` is a valid 47-byte `DS5EffectsState_t`.
+        unsafe {
+            SDL_SendGamepadEffect(
+                raw,
+                (state as *const Ds5EffectsState).cast(),
+                std::mem::size_of::<Ds5EffectsState>() as core::ffi::c_int,
+            );
+        }
+    }
+
     pub fn apply_feedback(&mut self, dt: f32, out: FeedbackOutput) {
         for pad in &mut self.pads {
             if let Some((r, g, b)) = pad.tracker.next_led_update(dt, out.led_rgb) {
@@ -734,6 +1073,16 @@ impl SdlGamepadHost {
                 unsafe {
                     SDL_RumbleGamepad(pad.raw, lo, hi, ms);
                 }
+            }
+            if pad.is_dualsense
+                && let Some(state) = pad.tracker.next_ds5_effect_update(
+                    dt,
+                    out.left_trigger,
+                    out.right_trigger,
+                    out.player_leds,
+                )
+            {
+                Self::send_ds5_effect(pad.raw, &state);
             }
         }
     }
@@ -777,9 +1126,12 @@ impl SdlGamepadHost {
         if raw.is_null() {
             return;
         }
+        // SAFETY: `raw` is a valid non-null `SDL_Gamepad` handle opened above.
+        let is_dualsense = unsafe { SDL_GetRealGamepadType(raw) == SDL_GAMEPAD_TYPE_PS5 };
         self.pads.push(ConnectedPad {
             id,
             raw,
+            is_dualsense,
             tracker: PadOutputTracker::default(),
         });
     }
@@ -799,6 +1151,15 @@ impl Drop for SdlGamepadHost {
     fn drop(&mut self) {
         self.stop_all_rumble();
         for pad in self.pads.drain(..) {
+            if pad.is_dualsense
+                && let Some(reset) = Ds5EffectsState::from_delta(
+                    Some(TriggerEffect::Off),
+                    Some(TriggerEffect::Off),
+                    Some(PLAYER_LED_CENTER),
+                )
+            {
+                Self::send_ds5_effect(pad.raw, &reset);
+            }
             // SAFETY: Every handle in `self.pads` was opened via `SDL_OpenGamepad`.
             unsafe {
                 SDL_CloseGamepad(pad.raw);
@@ -833,9 +1194,15 @@ mod tests {
             screen,
             window_focused: true,
             rumble_enabled: true,
+            modal_open: false,
             liquid_color: None,
             countdown_warning_red: false,
             countdown_urgent: false,
+            countdown_remaining_secs: None,
+            path_complete: false,
+            fast_forward_available: false,
+            fast_forward_active: false,
+            editor_canvas_active: false,
             has_active_leaks: false,
             summary_trophy: None,
             champion_ultralux: false,
@@ -1590,5 +1957,413 @@ mod tests {
         assert_eq!(app.screen, Screen::Paused);
         app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::Start));
         assert_eq!(app.screen, Screen::MatchPlaying);
+    }
+
+    #[test]
+    fn ds5_effect_packet_layout_and_trigger_encodings() {
+        assert_eq!(std::mem::size_of::<Ds5EffectsState>(), 47);
+
+        assert_eq!(
+            TriggerEffect::Off.to_ds5_bytes(),
+            [0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            TriggerEffect::Continuous {
+                start_pos: 24,
+                force: 180
+            }
+            .to_ds5_bytes(),
+            [0x01, 24, 180, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        // Weapon(2, 5, 4) -> zones = (1<<2)|(1<<5) = 0x0024, strength = 4-1 = 3.
+        assert_eq!(
+            TriggerEffect::Weapon {
+                start_zone: 2,
+                end_zone: 5,
+                strength: 4
+            }
+            .to_ds5_bytes(),
+            [0x25, 0x24, 0x00, 3, 0, 0, 0, 0, 0, 0, 0]
+        );
+        // Clamped out-of-range Weapon(0, 1, 20) -> start=2, end=3 (zones=0x000C), strength=8-1=7.
+        assert_eq!(
+            TriggerEffect::Weapon {
+                start_zone: 0,
+                end_zone: 1,
+                strength: 20
+            }
+            .to_ds5_bytes(),
+            [0x25, 0x0C, 0x00, 7, 0, 0, 0, 0, 0, 0, 0]
+        );
+        // Vibration clamps amplitude to 63.
+        assert_eq!(
+            TriggerEffect::Vibration {
+                frequency_hz: 24,
+                amplitude: 200,
+                start_pos: 20
+            }
+            .to_ds5_bytes(),
+            [0x06, 24, 63, 20, 0, 0, 0, 0, 0, 0, 0]
+        );
+
+        assert!(Ds5EffectsState::from_delta(None, None, None).is_none());
+
+        let rt = TriggerEffect::Weapon {
+            start_zone: 2,
+            end_zone: 6,
+            strength: 6,
+        };
+        let lt = TriggerEffect::Off;
+        let pkt = Ds5EffectsState::from_delta(Some(lt), Some(rt), Some(PLAYER_LED_THREE)).unwrap();
+        assert_eq!(pkt.enable_bits1, 0x04 | 0x08);
+        assert_eq!(pkt.enable_bits2, 0x10);
+        assert_eq!(pkt.right_trigger_effect, rt.to_ds5_bytes());
+        assert_eq!(pkt.left_trigger_effect, lt.to_ds5_bytes());
+        assert_eq!(pkt.pad_lights, PLAYER_LED_THREE | PLAYER_LED_INSTANT_BIT);
+        // Rumble & RGB LED bytes remain zeroed so SDL's managed LED/rumble state isn't clobbered.
+        assert_eq!((pkt.rumble_right, pkt.rumble_left), (0, 0));
+        assert_eq!((pkt.led_red, pkt.led_green, pkt.led_blue), (0, 0, 0));
+        assert_eq!(pkt.enable_bits1 & 0x03, 0);
+        assert_eq!(pkt.enable_bits2 & 0x04, 0);
+    }
+
+    #[test]
+    fn adaptive_triggers_track_gameplay_fast_forward_editor_and_safety_cutoffs() {
+        let mut fb = GamepadFeedback::new();
+
+        // Title, MatchPlaying, Paused -> Off.
+        for scr in [Screen::Title, Screen::MatchPlaying, Screen::Paused] {
+            let out = fb.update(0.02, base_ctx(scr));
+            assert_eq!(
+                (out.left_trigger, out.right_trigger),
+                (TriggerEffect::Off, TriggerEffect::Off)
+            );
+        }
+
+        // Gameplay fast-forward guard before path_complete -> firm Weapon(2, 6, 6).
+        let mut ctx = base_ctx(Screen::Playing);
+        ctx.fast_forward_available = true;
+        let firm = fb.update(0.02, ctx);
+        assert_eq!(firm.left_trigger, TriggerEffect::Off);
+        assert_eq!(
+            firm.right_trigger,
+            TriggerEffect::Weapon {
+                start_zone: 2,
+                end_zone: 6,
+                strength: 6
+            }
+        );
+
+        // Path complete -> lighter inviting break Weapon(2, 5, 4).
+        ctx.path_complete = true;
+        let ready = fb.update(0.02, ctx);
+        assert_eq!(
+            ready.right_trigger,
+            TriggerEffect::Weapon {
+                start_zone: 2,
+                end_zone: 5,
+                strength: 4
+            }
+        );
+
+        // Fast-forward active -> flowing water Vibration; leak active -> stronger vibration.
+        ctx.fast_forward_available = false;
+        ctx.fast_forward_active = true;
+        let rush = fb.update(0.02, ctx);
+        assert_eq!(
+            rush.right_trigger,
+            TriggerEffect::Vibration {
+                frequency_hz: 24,
+                amplitude: 22,
+                start_pos: 20
+            }
+        );
+        ctx.has_active_leaks = true;
+        let leak_rush = fb.update(0.02, ctx);
+        assert_eq!(
+            leak_rush.right_trigger,
+            TriggerEffect::Vibration {
+                frequency_hz: 16,
+                amplitude: 42,
+                start_pos: 10
+            }
+        );
+
+        // Editor Canvas arms both triggers; Editor UI, Modal, Unfocused, and Rumble disabled clear them.
+        let mut ed_ctx = base_ctx(Screen::Editor);
+        ed_ctx.editor_canvas_active = true;
+        let detent = TriggerEffect::Weapon {
+            start_zone: 2,
+            end_zone: 5,
+            strength: 4,
+        };
+        let ed_on = fb.update(0.02, ed_ctx);
+        assert_eq!((ed_on.left_trigger, ed_on.right_trigger), (detent, detent));
+
+        for off_ctx in [
+            FeedbackContext {
+                editor_canvas_active: false,
+                ..ed_ctx
+            },
+            FeedbackContext {
+                modal_open: true,
+                ..ed_ctx
+            },
+            FeedbackContext {
+                window_focused: false,
+                ..ed_ctx
+            },
+            FeedbackContext {
+                rumble_enabled: false,
+                ..ed_ctx
+            },
+        ] {
+            let off = fb.update(0.02, off_ctx);
+            assert_eq!(
+                (off.left_trigger, off.right_trigger),
+                (TriggerEffect::Off, TriggerEffect::Off)
+            );
+        }
+    }
+
+    #[test]
+    fn player_leds_display_countdown_flow_trophies_and_champion_wave() {
+        let mut fb = GamepadFeedback::new();
+
+        // Countdown 3 -> 2 -> 1.
+        let mut ctx = base_ctx(Screen::Playing);
+        ctx.countdown_remaining_secs = Some(2.6);
+        assert_eq!(fb.update(0.02, ctx).player_leds, PLAYER_LED_THREE);
+        ctx.countdown_remaining_secs = Some(1.5);
+        assert_eq!(fb.update(0.02, ctx).player_leds, PLAYER_LED_TWO);
+        ctx.countdown_remaining_secs = Some(0.5);
+        assert_eq!(fb.update(0.02, ctx).player_leds, PLAYER_LED_CENTER);
+
+        // Path complete alternates beacon & center over time.
+        ctx.countdown_remaining_secs = None;
+        ctx.path_complete = true;
+        let mut seen_beacon = false;
+        let mut seen_center = false;
+        for _ in 0..30 {
+            let p = fb.update(0.04, ctx).player_leds;
+            seen_beacon |= p == PLAYER_LED_BEACON;
+            seen_center |= p == PLAYER_LED_CENTER;
+        }
+        assert!(seen_beacon && seen_center);
+
+        // Fast-forward active steps through all 6 flow-chase frames.
+        ctx.fast_forward_active = true;
+        let mut chase_seen = Vec::new();
+        for _ in 0..30 {
+            let p = fb.update(0.04, ctx).player_leds;
+            if !chase_seen.contains(&p) {
+                chase_seen.push(p);
+            }
+        }
+        assert_eq!(chase_seen.len(), 6);
+
+        // Leaks alternate wings & center.
+        ctx.has_active_leaks = true;
+        let mut seen_wings = false;
+        let mut seen_mid = false;
+        for _ in 0..16 {
+            let p = fb.update(0.03, ctx).player_leds;
+            seen_wings |= p == PLAYER_LED_WINGS;
+            seen_mid |= p == PLAYER_LED_CENTER;
+        }
+        assert!(seen_wings && seen_mid);
+
+        // Summary trophy ranks.
+        let mut sum_ctx = base_ctx(Screen::Summary);
+        for (trophy, expected) in [
+            (Trophy::Platinum, PLAYER_LED_ALL),
+            (Trophy::Gold, PLAYER_LED_THREE),
+            (Trophy::Silver, PLAYER_LED_TWO),
+            (Trophy::Bronze, PLAYER_LED_CENTER),
+            (Trophy::None, PLAYER_LED_OFF),
+        ] {
+            sum_ctx.summary_trophy = Some(trophy);
+            assert_eq!(fb.update(0.02, sum_ctx).player_leds, expected);
+        }
+
+        // Champion symmetrical wave cycles cleanly, and focus loss turns all pips off.
+        let mut champ_seen = Vec::new();
+        for _ in 0..60 {
+            let p = fb.update(0.04, base_ctx(Screen::Champion)).player_leds;
+            if !champ_seen.contains(&p) {
+                champ_seen.push(p);
+            }
+        }
+        assert_eq!(champ_seen.len(), 6);
+
+        let mut unfocused = base_ctx(Screen::Champion);
+        unfocused.window_focused = false;
+        assert_eq!(fb.update(0.02, unfocused).player_leds, PLAYER_LED_OFF);
+    }
+
+    #[test]
+    fn pad_output_tracker_throttles_ds5_effects_and_heartbeats_player_leds() {
+        let mut tracker = PadOutputTracker::default();
+        let guard = TriggerEffect::Weapon {
+            start_zone: 2,
+            end_zone: 6,
+            strength: 6,
+        };
+        let flow = TriggerEffect::Vibration {
+            frequency_hz: 24,
+            amplitude: 22,
+            start_pos: 20,
+        };
+
+        // First call emits all three fields.
+        let first = tracker
+            .next_ds5_effect_update(0.0, TriggerEffect::Off, guard, PLAYER_LED_CENTER)
+            .expect("initial packet");
+        assert_eq!(first.enable_bits1, 0x04 | 0x08);
+        assert_eq!(first.enable_bits2, 0x10);
+
+        // Unchanged state returns None.
+        assert_eq!(
+            tracker.next_ds5_effect_update(0.016, TriggerEffect::Off, guard, PLAYER_LED_CENTER),
+            None
+        );
+
+        // Rapid player LED animation change within 50ms is throttled; passes at 50ms+.
+        assert_eq!(
+            tracker.next_ds5_effect_update(0.016, TriggerEffect::Off, guard, PLAYER_LED_TWO),
+            None
+        );
+        let led_only = tracker
+            .next_ds5_effect_update(0.025, TriggerEffect::Off, guard, PLAYER_LED_TWO)
+            .expect("player LED update after 50ms");
+        assert_eq!(led_only.enable_bits1, 0);
+        assert_eq!(led_only.enable_bits2, 0x10);
+        assert_eq!(led_only.pad_lights, PLAYER_LED_TWO | PLAYER_LED_INSTANT_BIT);
+
+        // Trigger change fires immediately even within 16ms, with only the changed trigger bit set.
+        let trig_only = tracker
+            .next_ds5_effect_update(0.016, TriggerEffect::Off, flow, PLAYER_LED_TWO)
+            .expect("trigger transitions immediately");
+        assert_eq!(trig_only.enable_bits1, 0x04);
+        assert_eq!(trig_only.enable_bits2, 0);
+        assert_eq!(trig_only.right_trigger_effect, flow.to_ds5_bytes());
+
+        // Steady player LED refreshes quietly at the 2.0s heartbeat.
+        assert_eq!(
+            tracker.next_ds5_effect_update(1.9, TriggerEffect::Off, flow, PLAYER_LED_TWO),
+            None
+        );
+        let heartbeat = tracker
+            .next_ds5_effect_update(0.2, TriggerEffect::Off, flow, PLAYER_LED_TWO)
+            .expect("2s heartbeat refresh");
+        assert_eq!(heartbeat.enable_bits1, 0);
+        assert_eq!(heartbeat.enable_bits2, 0x10);
+        assert_eq!(
+            heartbeat.pad_lights,
+            PLAYER_LED_TWO | PLAYER_LED_INSTANT_BIT
+        );
+    }
+
+    #[test]
+    fn game_app_drives_dualsense_triggers_and_player_leds() {
+        let Some(path) = asset_file_if_present() else {
+            return;
+        };
+        let bundle = AssetBundle::load_from_path(path).expect("real assets should load");
+        let tmp_dir = std::env::temp_dir().join("aqualux_ds5_feedback_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut app = GameApp::new_with_custom_dir(bundle, Some(120), Some(&tmp_dir), test_gpu())
+            .expect("init app");
+
+        // Launch non-tutorial level -> fast_forward_available arming R2 guard -> path_complete -> fast-forward -> focus loss.
+        app.clear_modals();
+        app.launch_level_def(app.assets.campaign_levels[5].clone());
+        app.board_pop_elapsed = None;
+        let _ = app.campaign_sim.as_mut().unwrap().skip_tutorials();
+        app.update(0.016);
+        assert_eq!(
+            app.feedback_output().right_trigger,
+            TriggerEffect::Weapon {
+                start_zone: 2,
+                end_zone: 6,
+                strength: 6
+            }
+        );
+
+        app.campaign_sim.as_mut().unwrap().path_complete = true;
+        app.update(0.016);
+        assert_eq!(
+            app.feedback_output().right_trigger,
+            TriggerEffect::Weapon {
+                start_zone: 2,
+                end_zone: 5,
+                strength: 4
+            }
+        );
+
+        app.trigger_action(UiAction::FastForward);
+        app.update(0.016);
+        assert!(matches!(
+            app.feedback_output().right_trigger,
+            TriggerEffect::Vibration { .. }
+        ));
+        assert!(matches!(
+            app.feedback_output().player_leds,
+            0x01 | 0x03 | 0x06 | 0x0C | 0x18 | 0x10
+        ));
+
+        app.set_window_focused(false);
+        assert_eq!(
+            (
+                app.feedback_output().left_trigger,
+                app.feedback_output().right_trigger,
+                app.feedback_output().player_leds,
+            ),
+            (TriggerEffect::Off, TriggerEffect::Off, PLAYER_LED_OFF)
+        );
+        app.set_window_focused(true);
+
+        // Editor Canvas arms both triggers; Editor UI disarms them.
+        app.custom_packs.packs = vec![crate::custom::LoadedPack {
+            id: "ds5_ed".to_string(),
+            path: std::path::PathBuf::new(),
+            source: crate::custom::PackSource::UserDir,
+            writable: true,
+            pack: crate::game::level_io::CustomPackFile {
+                meta: crate::game::level_io::CustomPackMeta {
+                    name: "DS5 Ed".to_string(),
+                    author: "Tester".to_string(),
+                    description: String::new(),
+                },
+                levels: vec![crate::game::level_io::default_starter_level(1)],
+            },
+        }];
+        app.custom_hub.selected_pack = 0;
+        app.custom_hub.selected_level = 0;
+        app.open_editor_for_selected_level();
+        app.update(0.016);
+        let detent = TriggerEffect::Weapon {
+            start_zone: 2,
+            end_zone: 5,
+            strength: 4,
+        };
+        assert_eq!(
+            (
+                app.feedback_output().left_trigger,
+                app.feedback_output().right_trigger,
+            ),
+            (detent, detent)
+        );
+
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::North));
+        app.update(0.016);
+        assert_eq!(
+            (
+                app.feedback_output().left_trigger,
+                app.feedback_output().right_trigger,
+            ),
+            (TriggerEffect::Off, TriggerEffect::Off)
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
