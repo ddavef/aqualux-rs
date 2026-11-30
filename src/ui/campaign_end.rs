@@ -397,11 +397,12 @@ impl GameApp {
     }
 
     pub(crate) fn play_random_bonus_sfx(&mut self) {
-        self.audio.play_sfx(if self.rng.random_bool(0.5) {
+        let name = if self.rng.random_bool(0.5) {
             "BonusOneSound"
         } else {
             "BonusTwoSound"
-        });
+        };
+        self.audio.play_controller_sfx_vol(name, 1.0);
     }
 
     pub(crate) fn show_status_toast(&mut self, text: &str) {

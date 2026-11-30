@@ -23,6 +23,53 @@ struct DelayedAudio {
     loop_forever: bool,
 }
 
+pub struct DecodedPcm {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub samples: Vec<f32>,
+}
+
+/// Decodes an embedded MP3/WAV asset buffer into interleaved `f32` PCM samples.
+pub fn decode_sound_pcm(bytes: &[u8]) -> Option<DecodedPcm> {
+    let dec = Decoder::new(Cursor::new(bytes.to_vec())).ok()?;
+    let sample_rate = dec.sample_rate().get();
+    let channels = dec.channels().get();
+    let samples: Vec<f32> = dec.collect();
+    if samples.is_empty() {
+        return None;
+    }
+    Some(DecodedPcm {
+        sample_rate,
+        channels,
+        samples,
+    })
+}
+
+/// Formats decoded PCM for a DualSense USB audio output sink, leaving channels 2+ strictly silent
+/// so chimes on 4-channel Surround/Pro sinks never buzz the VCM haptic actuators.
+pub fn format_pcm_for_dualsense(src: &DecodedPcm, out_channels: u16, volume: f32) -> Vec<f32> {
+    let src_ch = src.channels.max(1) as usize;
+    let out_ch = out_channels.max(1) as usize;
+    let vol = volume.clamp(0.0, 1.0);
+    let frames = src.samples.len() / src_ch;
+    let mut out = Vec::with_capacity(frames * out_ch);
+    for frame in src.samples.chunks_exact(src_ch) {
+        let (l, r) = if src_ch == 1 {
+            (frame[0] * vol, frame[0] * vol)
+        } else {
+            (frame[0] * vol, frame[1] * vol)
+        };
+        if out_ch == 1 {
+            out.push((l + r) * 0.5);
+        } else {
+            out.push(l);
+            out.push(r);
+            out.extend(std::iter::repeat_n(0.0, out_ch - 2));
+        }
+    }
+    out
+}
+
 pub struct AudioEngine {
     device_sink: Option<MixerDeviceSink>,
     music_player: Option<Player>,
@@ -31,6 +78,9 @@ pub struct AudioEngine {
     delayed: Vec<DelayedAudio>,
     pub music_volume: f32,
     pub sfx_volume: f32,
+    pub controller_speaker_enabled: bool,
+    pub controller_speaker_active: bool,
+    controller_sfx_queue: std::cell::RefCell<Vec<(String, f32)>>,
     window_focused: bool,
     #[cfg(test)]
     music_play_count: u32,
@@ -52,6 +102,9 @@ impl AudioEngine {
             delayed: Vec::new(),
             music_volume: music_vol.clamp(0.0, 1.0),
             sfx_volume: sfx_vol.clamp(0.0, 1.0),
+            controller_speaker_enabled: true,
+            controller_speaker_active: false,
+            controller_sfx_queue: std::cell::RefCell::new(Vec::new()),
             window_focused: true,
             #[cfg(test)]
             music_play_count: 0,
@@ -206,6 +259,36 @@ impl AudioEngine {
         player.set_volume(vol);
         player.append(decoder);
         player.detach();
+    }
+
+    pub fn play_controller_sfx_vol(&self, name: &str, vol_scale: f32) {
+        let vol = (self.effective_sfx_volume() * vol_scale).clamp(0.0, 1.0);
+        if vol <= 0.001 {
+            return;
+        }
+        if self.controller_speaker_enabled && self.controller_speaker_active {
+            self.controller_sfx_queue
+                .borrow_mut()
+                .push((name.to_string(), vol));
+        } else {
+            self.play_sfx_vol(name, vol_scale);
+        }
+    }
+
+    pub fn play_controller_speaker_test(&self, name: &str) {
+        if !self.controller_speaker_enabled {
+            return;
+        }
+        let vol = self.effective_sfx_volume().clamp(0.0, 1.0);
+        if vol > 0.001 {
+            self.controller_sfx_queue
+                .borrow_mut()
+                .push((name.to_string(), vol));
+        }
+    }
+
+    pub fn take_controller_sfx(&self) -> Vec<(String, f32)> {
+        std::mem::take(&mut *self.controller_sfx_queue.borrow_mut())
     }
 
     pub fn play_sfx_delayed(&mut self, name: &str, delay_secs: f32, vol_scale: f32) {

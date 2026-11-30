@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 ddavef aqualux-rs
 
+use crate::audio::{DecodedPcm, decode_sound_pcm, format_pcm_for_dualsense};
 use crate::game::{GameColor, Trophy};
 use crate::ui::Screen;
+use sdl3_sys::audio::{
+    SDL_AUDIO_F32, SDL_AudioDeviceID, SDL_AudioSpec, SDL_AudioStream, SDL_BindAudioStream,
+    SDL_CloseAudioDevice, SDL_CreateAudioStream, SDL_DestroyAudioStream, SDL_FlushAudioStream,
+    SDL_GetAudioDeviceFormat, SDL_GetAudioDeviceName, SDL_GetAudioPlaybackDevices,
+    SDL_GetAudioStreamQueued, SDL_OpenAudioDevice, SDL_PutAudioStreamData, SDL_ResumeAudioDevice,
+};
 use sdl3_sys::events::{
-    SDL_EVENT_GAMEPAD_ADDED, SDL_EVENT_GAMEPAD_REMOVED, SDL_Event, SDL_PollEvent,
+    SDL_EVENT_AUDIO_DEVICE_ADDED, SDL_EVENT_AUDIO_DEVICE_REMOVED, SDL_EVENT_GAMEPAD_ADDED,
+    SDL_EVENT_GAMEPAD_REMOVED, SDL_Event, SDL_PollEvent,
 };
 use sdl3_sys::gamepad::{
     SDL_CloseGamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_GAMEPAD_AXIS_LEFTX,
@@ -20,9 +28,11 @@ use sdl3_sys::hints::{
     SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, SDL_HINT_JOYSTICK_ENHANCED_REPORTS,
     SDL_HINT_JOYSTICK_HIDAPI_PS5_PLAYER_LED, SDL_SetHint,
 };
-use sdl3_sys::init::{SDL_INIT_GAMEPAD, SDL_InitSubSystem, SDL_QuitSubSystem};
+use sdl3_sys::init::{SDL_INIT_AUDIO, SDL_INIT_GAMEPAD, SDL_InitSubSystem, SDL_QuitSubSystem};
 use sdl3_sys::joystick::SDL_JoystickID;
 use sdl3_sys::stdinc::SDL_free;
+use std::collections::HashMap;
+use std::ffi::CStr;
 
 const DEFAULT_LED_RGB: (f32, f32, f32) = (20.0, 136.0, 255.0);
 const LED_UPDATE_INTERVAL_SECS: f32 = 0.033;
@@ -39,6 +49,10 @@ const PLAYER_LED_BEACON: u8 = 0x0E;
 const PLAYER_LED_WINGS: u8 = 0x1B;
 const PLAYER_LED_ALL: u8 = 0x1F;
 const PLAYER_LED_INSTANT_BIT: u8 = 0x20;
+const DS5_SPEAKER_VOLUME_DEFAULT: u8 = 0x64;
+const DS5_AUDIO_ROUTE_SPEAKER: u8 = 0x30;
+const DS5_AUDIO_ROUTE_HEADPHONES: u8 = 0x00;
+const MAX_DUALSENSE_SPEAKER_STREAMS: usize = 8;
 const STICK_ENGAGE: f32 = 0.45;
 const STICK_RELEASE: f32 = 0.28;
 const TRIGGER_PRESS: f32 = 0.50;
@@ -365,12 +379,45 @@ pub struct Ds5EffectsState {
 
 const _: () = assert!(std::mem::size_of::<Ds5EffectsState>() == 47);
 
+/// Matches and ranks playback device names that expose the DualSense built-in USB speaker.
+pub fn dualsense_audio_device_score(name: &str) -> Option<u8> {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("microphone") || lower.contains("mic") || lower.contains("input") {
+        return None;
+    }
+    if lower.contains("saxense") {
+        return Some(85);
+    }
+    if lower.contains("dualsense") {
+        if lower.contains("speaker") {
+            Some(100)
+        } else if lower.contains("stereo") {
+            Some(90)
+        } else if lower.contains("surround") || lower.contains("pro") {
+            Some(80)
+        } else {
+            Some(75)
+        }
+    } else if lower.contains("wireless controller") {
+        if lower.contains("speaker") {
+            Some(65)
+        } else if lower.contains("stereo") {
+            Some(60)
+        } else {
+            Some(50)
+        }
+    } else {
+        None
+    }
+}
+
 impl Ds5EffectsState {
     /// Builds a DualSense effects delta without touching rumble or RGB lightbar flags.
     pub fn from_delta(
         left: Option<TriggerEffect>,
         right: Option<TriggerEffect>,
         player_leds: Option<u8>,
+        speaker_route: Option<bool>,
     ) -> Option<Self> {
         let mut s = Self {
             enable_bits1: 0,
@@ -402,6 +449,18 @@ impl Ds5EffectsState {
         if let Some(lt) = left {
             s.enable_bits1 |= 0x08;
             s.left_trigger_effect = lt.to_ds5_bytes();
+        }
+        match speaker_route {
+            Some(true) => {
+                s.enable_bits1 |= 0x20 | 0x80;
+                s.speaker_volume = DS5_SPEAKER_VOLUME_DEFAULT;
+                s.audio_enable_bits = DS5_AUDIO_ROUTE_SPEAKER;
+            }
+            Some(false) => {
+                s.enable_bits1 |= 0x80;
+                s.audio_enable_bits = DS5_AUDIO_ROUTE_HEADPHONES;
+            }
+            None => {}
         }
         if let Some(mask) = player_leds {
             s.enable_bits2 |= 0x10;
@@ -861,6 +920,7 @@ struct PadOutputTracker {
     last_right_trigger: Option<TriggerEffect>,
     last_player_leds: Option<u8>,
     player_led_elapsed: f32,
+    last_speaker_routed: Option<bool>,
 }
 
 impl PadOutputTracker {
@@ -907,18 +967,26 @@ impl PadOutputTracker {
         left: TriggerEffect,
         right: TriggerEffect,
         player_leds: u8,
+        want_speaker_route: bool,
     ) -> Option<Ds5EffectsState> {
         let player_leds = player_leds & PLAYER_LED_ALL;
         self.player_led_elapsed += dt.max(0.0);
 
         let send_left = (self.last_left_trigger != Some(left)).then_some(left);
         let send_right = (self.last_right_trigger != Some(right)).then_some(right);
-        let trigger_changed = send_left.is_some() || send_right.is_some();
+        let send_speaker = if want_speaker_route && self.last_speaker_routed != Some(true) {
+            Some(true)
+        } else if !want_speaker_route && self.last_speaker_routed == Some(true) {
+            Some(false)
+        } else {
+            None
+        };
+        let immediate = send_left.is_some() || send_right.is_some() || send_speaker.is_some();
         let led_changed = self.last_player_leds != Some(player_leds);
 
         let send_leds = if self.last_player_leds.is_none()
             || (led_changed
-                && (trigger_changed || self.player_led_elapsed >= DS5_PLAYER_LED_INTERVAL_SECS))
+                && (immediate || self.player_led_elapsed >= DS5_PLAYER_LED_INTERVAL_SECS))
             || self.player_led_elapsed >= DS5_PLAYER_LED_REFRESH_SECS
         {
             Some(player_leds)
@@ -932,16 +1000,143 @@ impl PadOutputTracker {
         if let Some(rt) = send_right {
             self.last_right_trigger = Some(rt);
         }
+        if let Some(sr) = send_speaker {
+            self.last_speaker_routed = Some(sr);
+        }
         if let Some(mask) = send_leds {
             self.last_player_leds = Some(mask);
             self.player_led_elapsed = 0.0;
         }
-        Ds5EffectsState::from_delta(send_left, send_right, send_leds)
+        Ds5EffectsState::from_delta(send_left, send_right, send_leds, send_speaker)
+    }
+
+    fn was_speaker_routed(&self) -> bool {
+        self.last_speaker_routed == Some(true)
     }
 
     fn reset_rumble(&mut self) {
         self.last_rumble = (0, 0);
         self.rumble_elapsed = 0.0;
+    }
+}
+
+struct DualSenseAudioOut {
+    physical_id: SDL_AudioDeviceID,
+    logical_id: SDL_AudioDeviceID,
+    out_channels: u16,
+    out_freq: u32,
+    streams: Vec<*mut SDL_AudioStream>,
+}
+
+impl DualSenseAudioOut {
+    fn open(physical_id: SDL_AudioDeviceID) -> Option<Self> {
+        let mut dev_spec = SDL_AudioSpec::default();
+        // SAFETY: `physical_id` comes from `SDL_GetAudioPlaybackDevices` and `dev_spec` is valid out-param storage.
+        let ok =
+            unsafe { SDL_GetAudioDeviceFormat(physical_id, &mut dev_spec, std::ptr::null_mut()) };
+        let (out_channels, out_freq) = if ok {
+            (
+                (dev_spec.channels.max(1) as u16).clamp(1, 8),
+                dev_spec.freq.max(22050) as u32,
+            )
+        } else {
+            (2, 48000)
+        };
+        let want_spec = SDL_AudioSpec {
+            format: SDL_AUDIO_F32,
+            channels: out_channels as core::ffi::c_int,
+            freq: out_freq as core::ffi::c_int,
+        };
+        // SAFETY: Opening a valid physical playback device with explicit f32 spec returns 0 on failure.
+        let logical_id = unsafe { SDL_OpenAudioDevice(physical_id, &want_spec) };
+        if logical_id.0 == 0 {
+            return None;
+        }
+        // SAFETY: `logical_id` is a valid opened logical audio device handle.
+        unsafe {
+            SDL_ResumeAudioDevice(logical_id);
+        }
+        Some(Self {
+            physical_id,
+            logical_id,
+            out_channels,
+            out_freq,
+            streams: Vec::new(),
+        })
+    }
+
+    fn reap_finished_streams(&mut self) {
+        self.streams.retain(|&stream| {
+            // SAFETY: Every pointer in `self.streams` was created via `SDL_CreateAudioStream`.
+            let queued = unsafe { SDL_GetAudioStreamQueued(stream) };
+            if queued <= 0 {
+                unsafe {
+                    SDL_DestroyAudioStream(stream);
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn play_pcm(&mut self, pcm: &DecodedPcm, vol: f32) {
+        self.reap_finished_streams();
+        while self.streams.len() >= MAX_DUALSENSE_SPEAKER_STREAMS {
+            let old = self.streams.remove(0);
+            // SAFETY: `old` is a live `SDL_AudioStream` owned by `self.streams`.
+            unsafe {
+                SDL_DestroyAudioStream(old);
+            }
+        }
+        let formatted = format_pcm_for_dualsense(pcm, self.out_channels, vol);
+        if formatted.is_empty() {
+            return;
+        }
+        let src_spec = SDL_AudioSpec {
+            format: SDL_AUDIO_F32,
+            channels: self.out_channels as core::ffi::c_int,
+            freq: pcm.sample_rate.max(8000) as core::ffi::c_int,
+        };
+        let dst_spec = SDL_AudioSpec {
+            format: SDL_AUDIO_F32,
+            channels: self.out_channels as core::ffi::c_int,
+            freq: self.out_freq as core::ffi::c_int,
+        };
+        // SAFETY: Both specs are valid initialized structs; failure returns null cleanly.
+        let stream = unsafe { SDL_CreateAudioStream(&src_spec, &dst_spec) };
+        if stream.is_null() {
+            return;
+        }
+        let byte_len = std::mem::size_of_val(formatted.as_slice()) as core::ffi::c_int;
+        // SAFETY: `stream` and `formatted` live for the call; `SDL_BindAudioStream` attaches to our open logical device.
+        let ok = unsafe {
+            SDL_PutAudioStreamData(stream, formatted.as_ptr().cast(), byte_len)
+                && SDL_FlushAudioStream(stream)
+                && SDL_BindAudioStream(self.logical_id, stream)
+        };
+        if ok {
+            self.streams.push(stream);
+        } else {
+            unsafe {
+                SDL_DestroyAudioStream(stream);
+            }
+        }
+    }
+}
+
+impl Drop for DualSenseAudioOut {
+    fn drop(&mut self) {
+        for stream in self.streams.drain(..) {
+            // SAFETY: Destroying a stream unbinds it automatically from `self.logical_id`.
+            unsafe {
+                SDL_DestroyAudioStream(stream);
+            }
+        }
+        // SAFETY: `self.logical_id` was opened via `SDL_OpenAudioDevice` and is closed once.
+        unsafe {
+            SDL_CloseAudioDevice(self.logical_id);
+        }
     }
 }
 
@@ -955,25 +1150,35 @@ struct ConnectedPad {
 pub struct SdlGamepadHost {
     pads: Vec<ConnectedPad>,
     input: GamepadInputTracker,
+    audio_inited: bool,
+    speaker_enabled: bool,
+    speaker: Option<DualSenseAudioOut>,
+    pcm_cache: HashMap<String, DecodedPcm>,
 }
 
 impl SdlGamepadHost {
     pub fn try_init() -> Option<Self> {
-        // SAFETY: Setting hints and initializing only SDL's gamepad subsystem (never video)
+        // SAFETY: Setting hints and initializing SDL gamepad + audio subsystems (never video)
         // does not touch winit's display connection and degrades cleanly if SDL init fails.
-        unsafe {
+        let audio_inited = unsafe {
             SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, c"1".as_ptr());
             SDL_SetHint(SDL_HINT_JOYSTICK_ENHANCED_REPORTS, c"1".as_ptr());
             SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5_PLAYER_LED, c"0".as_ptr());
             if !SDL_InitSubSystem(SDL_INIT_GAMEPAD) {
                 return None;
             }
-        }
+            SDL_InitSubSystem(SDL_INIT_AUDIO)
+        };
         let mut host = Self {
             pads: Vec::new(),
             input: GamepadInputTracker::default(),
+            audio_inited,
+            speaker_enabled: true,
+            speaker: None,
+            pcm_cache: HashMap::new(),
         };
         host.open_existing_gamepads();
+        host.refresh_dualsense_speaker();
         Some(host)
     }
 
@@ -1031,6 +1236,7 @@ impl SdlGamepadHost {
     }
 
     fn poll_events(&mut self) {
+        let mut refresh_audio = false;
         let mut ev = std::mem::MaybeUninit::<SDL_Event>::zeroed();
         // SAFETY: `SDL_PollEvent` writes an initialized `SDL_Event` when returning `true`.
         while unsafe { SDL_PollEvent(ev.as_mut_ptr()) } {
@@ -1039,9 +1245,106 @@ impl SdlGamepadHost {
             if ev_type == SDL_EVENT_GAMEPAD_ADDED.0 {
                 let id = unsafe { ev.gdevice.which };
                 self.open_pad(id);
+                refresh_audio = true;
             } else if ev_type == SDL_EVENT_GAMEPAD_REMOVED.0 {
                 let id = unsafe { ev.gdevice.which };
                 self.close_pad(id);
+                refresh_audio = true;
+            } else if ev_type == SDL_EVENT_AUDIO_DEVICE_ADDED.0
+                || ev_type == SDL_EVENT_AUDIO_DEVICE_REMOVED.0
+            {
+                refresh_audio = true;
+            }
+        }
+        if refresh_audio {
+            self.refresh_dualsense_speaker();
+        }
+    }
+
+    fn has_dualsense_pad(&self) -> bool {
+        self.pads.iter().any(|p| p.is_dualsense)
+    }
+
+    pub fn set_speaker_enabled(&mut self, enabled: bool) {
+        if self.speaker_enabled != enabled {
+            self.speaker_enabled = enabled;
+            self.refresh_dualsense_speaker();
+        }
+    }
+
+    pub fn has_dualsense_speaker(&self) -> bool {
+        self.speaker_enabled && self.speaker.is_some() && self.has_dualsense_pad()
+    }
+
+    fn refresh_dualsense_speaker(&mut self) {
+        if !self.audio_inited || !self.speaker_enabled || !self.has_dualsense_pad() {
+            self.speaker = None;
+            return;
+        }
+        let mut count: core::ffi::c_int = 0;
+        // SAFETY: `SDL_GetAudioPlaybackDevices` returns an SDL-allocated array freed below via `SDL_free`.
+        let devs_ptr = unsafe { SDL_GetAudioPlaybackDevices(&mut count) };
+        if devs_ptr.is_null() {
+            self.speaker = None;
+            return;
+        }
+        let mut best: Option<(u8, SDL_AudioDeviceID)> = None;
+        if count > 0 {
+            // SAFETY: `devs_ptr` holds `count` valid playback device IDs.
+            let devs = unsafe { std::slice::from_raw_parts(devs_ptr, count as usize) };
+            for &dev_id in devs {
+                // SAFETY: `SDL_GetAudioDeviceName` returns a borrowed NUL-terminated UTF-8 string or null.
+                let name_ptr = unsafe { SDL_GetAudioDeviceName(dev_id) };
+                if name_ptr.is_null() {
+                    continue;
+                }
+                let name = unsafe { CStr::from_ptr(name_ptr) }.to_string_lossy();
+                if let Some(score) = dualsense_audio_device_score(&name)
+                    && best.is_none_or(|(b, _)| score > b)
+                {
+                    best = Some((score, dev_id));
+                }
+            }
+        }
+        // SAFETY: `devs_ptr` was allocated by `SDL_GetAudioPlaybackDevices`.
+        unsafe {
+            SDL_free(devs_ptr.cast());
+        }
+
+        let Some((_, best_id)) = best else {
+            self.speaker = None;
+            return;
+        };
+        if self
+            .speaker
+            .as_ref()
+            .is_some_and(|cur| cur.physical_id == best_id)
+        {
+            return;
+        }
+        self.speaker = DualSenseAudioOut::open(best_id);
+    }
+
+    pub fn play_controller_sfx(
+        &mut self,
+        sounds: &HashMap<String, Vec<u8>>,
+        events: &[(String, f32)],
+    ) {
+        if events.is_empty() || !self.has_dualsense_speaker() {
+            return;
+        }
+        let Some(speaker) = &mut self.speaker else {
+            return;
+        };
+        for (name, vol) in events {
+            if !self.pcm_cache.contains_key(name)
+                && let Some(bytes) = sounds.get(name)
+                && let Some(pcm) = decode_sound_pcm(bytes)
+            {
+                self.pcm_cache.insert(name.clone(), pcm);
+            }
+            if let Some(pcm) = self.pcm_cache.get(name) {
+                speaker.play_pcm(pcm, *vol);
             }
         }
     }
@@ -1058,6 +1361,10 @@ impl SdlGamepadHost {
     }
 
     pub fn apply_feedback(&mut self, dt: f32, out: FeedbackOutput) {
+        if let Some(speaker) = &mut self.speaker {
+            speaker.reap_finished_streams();
+        }
+        let want_speaker_route = self.has_dualsense_speaker();
         for pad in &mut self.pads {
             if let Some((r, g, b)) = pad.tracker.next_led_update(dt, out.led_rgb) {
                 // SAFETY: `pad.raw` is a valid opened `SDL_Gamepad` handle owned by `self.pads`.
@@ -1080,6 +1387,7 @@ impl SdlGamepadHost {
                     out.left_trigger,
                     out.right_trigger,
                     out.player_leds,
+                    want_speaker_route,
                 )
             {
                 Self::send_ds5_effect(pad.raw, &state);
@@ -1149,6 +1457,7 @@ impl SdlGamepadHost {
 
 impl Drop for SdlGamepadHost {
     fn drop(&mut self) {
+        self.speaker = None;
         self.stop_all_rumble();
         for pad in self.pads.drain(..) {
             if pad.is_dualsense
@@ -1156,6 +1465,7 @@ impl Drop for SdlGamepadHost {
                     Some(TriggerEffect::Off),
                     Some(TriggerEffect::Off),
                     Some(PLAYER_LED_CENTER),
+                    pad.tracker.was_speaker_routed().then_some(false),
                 )
             {
                 Self::send_ds5_effect(pad.raw, &reset);
@@ -1165,8 +1475,11 @@ impl Drop for SdlGamepadHost {
                 SDL_CloseGamepad(pad.raw);
             }
         }
-        // SAFETY: Matches the `SDL_InitSubSystem(SDL_INIT_GAMEPAD)` call in `try_init`.
+        // SAFETY: Matches the `SDL_InitSubSystem` calls in `try_init`.
         unsafe {
+            if self.audio_inited {
+                SDL_QuitSubSystem(SDL_INIT_AUDIO);
+            }
             SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
         }
     }
@@ -2006,7 +2319,7 @@ mod tests {
             [0x06, 24, 63, 20, 0, 0, 0, 0, 0, 0, 0]
         );
 
-        assert!(Ds5EffectsState::from_delta(None, None, None).is_none());
+        assert!(Ds5EffectsState::from_delta(None, None, None, None).is_none());
 
         let rt = TriggerEffect::Weapon {
             start_zone: 2,
@@ -2014,7 +2327,8 @@ mod tests {
             strength: 6,
         };
         let lt = TriggerEffect::Off;
-        let pkt = Ds5EffectsState::from_delta(Some(lt), Some(rt), Some(PLAYER_LED_THREE)).unwrap();
+        let pkt =
+            Ds5EffectsState::from_delta(Some(lt), Some(rt), Some(PLAYER_LED_THREE), None).unwrap();
         assert_eq!(pkt.enable_bits1, 0x04 | 0x08);
         assert_eq!(pkt.enable_bits2, 0x10);
         assert_eq!(pkt.right_trigger_effect, rt.to_ds5_bytes());
@@ -2215,26 +2529,32 @@ mod tests {
             start_pos: 20,
         };
 
-        // First call emits all three fields.
+        // First call emits all three fields (speaker_route = false leaves audio flags untouched).
         let first = tracker
-            .next_ds5_effect_update(0.0, TriggerEffect::Off, guard, PLAYER_LED_CENTER)
+            .next_ds5_effect_update(0.0, TriggerEffect::Off, guard, PLAYER_LED_CENTER, false)
             .expect("initial packet");
         assert_eq!(first.enable_bits1, 0x04 | 0x08);
         assert_eq!(first.enable_bits2, 0x10);
 
         // Unchanged state returns None.
         assert_eq!(
-            tracker.next_ds5_effect_update(0.016, TriggerEffect::Off, guard, PLAYER_LED_CENTER),
+            tracker.next_ds5_effect_update(
+                0.016,
+                TriggerEffect::Off,
+                guard,
+                PLAYER_LED_CENTER,
+                false
+            ),
             None
         );
 
         // Rapid player LED animation change within 50ms is throttled; passes at 50ms+.
         assert_eq!(
-            tracker.next_ds5_effect_update(0.016, TriggerEffect::Off, guard, PLAYER_LED_TWO),
+            tracker.next_ds5_effect_update(0.016, TriggerEffect::Off, guard, PLAYER_LED_TWO, false),
             None
         );
         let led_only = tracker
-            .next_ds5_effect_update(0.025, TriggerEffect::Off, guard, PLAYER_LED_TWO)
+            .next_ds5_effect_update(0.025, TriggerEffect::Off, guard, PLAYER_LED_TWO, false)
             .expect("player LED update after 50ms");
         assert_eq!(led_only.enable_bits1, 0);
         assert_eq!(led_only.enable_bits2, 0x10);
@@ -2242,7 +2562,7 @@ mod tests {
 
         // Trigger change fires immediately even within 16ms, with only the changed trigger bit set.
         let trig_only = tracker
-            .next_ds5_effect_update(0.016, TriggerEffect::Off, flow, PLAYER_LED_TWO)
+            .next_ds5_effect_update(0.016, TriggerEffect::Off, flow, PLAYER_LED_TWO, false)
             .expect("trigger transitions immediately");
         assert_eq!(trig_only.enable_bits1, 0x04);
         assert_eq!(trig_only.enable_bits2, 0);
@@ -2250,11 +2570,11 @@ mod tests {
 
         // Steady player LED refreshes quietly at the 2.0s heartbeat.
         assert_eq!(
-            tracker.next_ds5_effect_update(1.9, TriggerEffect::Off, flow, PLAYER_LED_TWO),
+            tracker.next_ds5_effect_update(1.9, TriggerEffect::Off, flow, PLAYER_LED_TWO, false),
             None
         );
         let heartbeat = tracker
-            .next_ds5_effect_update(0.2, TriggerEffect::Off, flow, PLAYER_LED_TWO)
+            .next_ds5_effect_update(0.2, TriggerEffect::Off, flow, PLAYER_LED_TWO, false)
             .expect("2s heartbeat refresh");
         assert_eq!(heartbeat.enable_bits1, 0);
         assert_eq!(heartbeat.enable_bits2, 0x10);
@@ -2364,6 +2684,263 @@ mod tests {
             ),
             (TriggerEffect::Off, TriggerEffect::Off)
         );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn dualsense_audio_device_name_matching_and_scoring() {
+        let speaker =
+            dualsense_audio_device_score("DualSense Wireless Controller Speaker").unwrap();
+        let stereo =
+            dualsense_audio_device_score("DualSense Wireless Controller Analog Stereo").unwrap();
+        let surround =
+            dualsense_audio_device_score("DualSense Wireless Controller Analog Surround 4.0")
+                .unwrap();
+        let pro = dualsense_audio_device_score("DualSense Wireless Controller Pro").unwrap();
+        let wasapi =
+            dualsense_audio_device_score("Speakers (DualSense Wireless Controller)").unwrap();
+        let saxense = dualsense_audio_device_score("SAxense DualSense Virtual Sink").unwrap();
+        let wc_spk = dualsense_audio_device_score("Speakers (2- Wireless Controller)").unwrap();
+
+        assert!(speaker > stereo && stereo > surround && surround == pro);
+        assert_eq!(wasapi, 100);
+        assert!(saxense > surround);
+        assert!(wc_spk < dualsense_audio_device_score("DualSense").unwrap());
+
+        assert!(dualsense_audio_device_score("DualSense Wireless Controller Microphone").is_none());
+        assert!(dualsense_audio_device_score("Wireless Controller Mic").is_none());
+        assert!(dualsense_audio_device_score("DualSense Input").is_none());
+        assert!(dualsense_audio_device_score("Built-in Audio Analog Stereo").is_none());
+        assert!(dualsense_audio_device_score("HDMI / DisplayPort 2").is_none());
+    }
+
+    #[test]
+    fn dualsense_pcm_formatting_isolates_channels_on_4ch_and_decodes_real_chime() {
+        let mono_src = DecodedPcm {
+            sample_rate: 44100,
+            channels: 1,
+            samples: vec![0.5, -0.25],
+        };
+        assert_eq!(format_pcm_for_dualsense(&mono_src, 1, 0.8), vec![0.4, -0.2]);
+        assert_eq!(
+            format_pcm_for_dualsense(&mono_src, 2, 0.5),
+            vec![0.25, 0.25, -0.125, -0.125]
+        );
+        assert_eq!(
+            format_pcm_for_dualsense(&mono_src, 4, 1.0),
+            vec![0.5, 0.5, 0.0, 0.0, -0.25, -0.25, 0.0, 0.0]
+        );
+
+        let stereo_src = DecodedPcm {
+            sample_rate: 48000,
+            channels: 2,
+            samples: vec![0.8, 0.4, -0.6, 0.2],
+        };
+        let mono_downmix = format_pcm_for_dualsense(&stereo_src, 1, 0.5);
+        assert_eq!(mono_downmix.len(), 2);
+        assert!((mono_downmix[0] - 0.3).abs() < 1e-6);
+        assert!((mono_downmix[1] - (-0.1)).abs() < 1e-6);
+        let ch4 = format_pcm_for_dualsense(&stereo_src, 4, 0.5);
+        assert_eq!(ch4, vec![0.4, 0.2, 0.0, 0.0, -0.3, 0.1, 0.0, 0.0]);
+        assert_eq!(ch4[2], 0.0);
+        assert_eq!(ch4[3], 0.0);
+        assert_eq!(ch4[6], 0.0);
+        assert_eq!(ch4[7], 0.0);
+
+        if let Some(path) = asset_file_if_present() {
+            let bundle = AssetBundle::load_from_path(path).expect("real assets should load");
+            for name in ["BonusOneSound", "BonusTwoSound"] {
+                let bytes = bundle.sounds.get(name).expect("bonus sound present");
+                let pcm = decode_sound_pcm(bytes).expect("bonus sound should decode to PCM");
+                assert!(pcm.sample_rate >= 11025 && pcm.channels >= 1 && !pcm.samples.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn ds5_speaker_hid_routing_and_tracker_lifecycle() {
+        let on = Ds5EffectsState::from_delta(None, None, None, Some(true)).unwrap();
+        assert_eq!(on.enable_bits1, 0x20 | 0x80);
+        assert_eq!(on.speaker_volume, DS5_SPEAKER_VOLUME_DEFAULT);
+        assert_eq!(on.audio_enable_bits, DS5_AUDIO_ROUTE_SPEAKER);
+
+        let off = Ds5EffectsState::from_delta(None, None, None, Some(false)).unwrap();
+        assert_eq!(off.enable_bits1, 0x80);
+        assert_eq!(off.audio_enable_bits, DS5_AUDIO_ROUTE_HEADPHONES);
+
+        let mut tracker = PadOutputTracker::default();
+        // Bluetooth / no USB sink: never touches speaker routing bits.
+        let init = tracker
+            .next_ds5_effect_update(
+                0.0,
+                TriggerEffect::Off,
+                TriggerEffect::Off,
+                PLAYER_LED_CENTER,
+                false,
+            )
+            .unwrap();
+        assert_eq!(init.enable_bits1 & (0x20 | 0x80), 0);
+        assert!(!tracker.was_speaker_routed());
+
+        // USB sink detected: arms speaker route immediately and tracks it.
+        let arm = tracker
+            .next_ds5_effect_update(
+                0.016,
+                TriggerEffect::Off,
+                TriggerEffect::Off,
+                PLAYER_LED_CENTER,
+                true,
+            )
+            .unwrap();
+        assert_eq!(arm.enable_bits1, 0x20 | 0x80);
+        assert_eq!(arm.audio_enable_bits, DS5_AUDIO_ROUTE_SPEAKER);
+        assert!(tracker.was_speaker_routed());
+
+        // Steady state doesn't re-send.
+        assert!(
+            tracker
+                .next_ds5_effect_update(
+                    0.016,
+                    TriggerEffect::Off,
+                    TriggerEffect::Off,
+                    PLAYER_LED_CENTER,
+                    true
+                )
+                .is_none()
+        );
+
+        // User disables speaker -> immediately restores headphones path.
+        let disarm = tracker
+            .next_ds5_effect_update(
+                0.016,
+                TriggerEffect::Off,
+                TriggerEffect::Off,
+                PLAYER_LED_CENTER,
+                false,
+            )
+            .unwrap();
+        assert_eq!(disarm.enable_bits1, 0x80);
+        assert_eq!(disarm.audio_enable_bits, DS5_AUDIO_ROUTE_HEADPHONES);
+        assert!(!tracker.was_speaker_routed());
+    }
+
+    #[test]
+    fn controller_speaker_option_routing_and_fallback_integration() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"sfx_volume":0.8}"#).unwrap();
+        assert!(legacy.controller_speaker);
+
+        for allow_diff in [false, true] {
+            for show_cal in [false, true] {
+                let lay = options_layout_for(allow_diff, show_cal);
+                assert!(((lay.base_y + lay.bh * 0.5) - 300.0).abs() < 0.5);
+                assert!(lay.rumble_y < lay.speaker_y && lay.speaker_y < lay.win_y);
+            }
+        }
+
+        let Some(path) = asset_file_if_present() else {
+            return;
+        };
+        let bundle = AssetBundle::load_from_path(path).expect("real assets should load");
+        let tmp_dir = std::env::temp_dir().join("aqualux_speaker_opt_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut app = GameApp::new_with_custom_dir(bundle, Some(120), Some(&tmp_dir), test_gpu())
+            .expect("init app");
+
+        app.trigger_action(UiAction::OpenOptions);
+        let btns = build_modal_buttons(
+            app.modals.last().unwrap(),
+            &app.assets,
+            &app.renderer.bank,
+            &app.renderer.fonts,
+            &app.save,
+            app.hdr_available,
+            app.hdr_manual_calibration,
+        );
+        let spk_btn = btns
+            .iter()
+            .find(|b| b.id == "opt_speaker" && b.enabled)
+            .unwrap();
+        assert!(spk_btn.rect.contains(
+            options_layout(false).bx + 30.0,
+            options_layout(false).speaker_y + 8.0
+        ));
+
+        // Toggle off -> silent; toggle on -> queues BonusOneSound controller test without main sfx_log.
+        let _ = app.audio.take_sfx_log();
+        let _ = app.audio.take_controller_sfx();
+        assert!(app.save.config.controller_speaker);
+        app.trigger_action(UiAction::ToggleControllerSpeaker);
+        assert!(!app.save.config.controller_speaker);
+        assert!(!app.audio.controller_speaker_enabled);
+        assert!(app.audio.take_controller_sfx().is_empty());
+        assert!(app.audio.take_sfx_log().is_empty());
+
+        app.trigger_action(UiAction::ToggleControllerSpeaker);
+        assert!(app.save.config.controller_speaker);
+        assert!(app.audio.controller_speaker_enabled);
+        assert!(app.audio.take_sfx_log().is_empty());
+        let test_q = app.audio.take_controller_sfx();
+        assert_eq!(test_q.len(), 1);
+        assert_eq!(test_q[0].0, "BonusOneSound");
+
+        // When DualSense USB speaker is active, +100 chimes and gameplay controller cues
+        // route exclusively to the controller speaker and are completely muted on the PC.
+        app.audio.controller_speaker_active = true;
+        app.play_random_bonus_sfx();
+        let q = app.audio.take_controller_sfx();
+        assert_eq!(q.len(), 1);
+        assert!(q[0].0 == "BonusOneSound" || q[0].0 == "BonusTwoSound");
+        assert!(app.audio.take_sfx_log().is_empty());
+
+        let layout =
+            crate::render::BoardLayout::compute(6, 6, crate::ui::hud::campaign_board_area());
+        app.handle_sim_events(
+            vec![
+                crate::game::SimEvent::PlaySfx("AlarmBeepSound"),
+                crate::game::SimEvent::PlaySfx("BlubThreeSound"),
+                crate::game::SimEvent::PlaySfx("SwishSound"),
+            ],
+            layout,
+        );
+        let sim_q: Vec<String> = app
+            .audio
+            .take_controller_sfx()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(
+            sim_q,
+            vec!["AlarmBeepSound", "BlubThreeSound", "SwishSound"]
+        );
+        assert!(app.audio.take_sfx_log().is_empty());
+
+        // Toggling speaker OFF while DualSense is connected routes all cues back to PC.
+        app.trigger_action(UiAction::ToggleControllerSpeaker);
+        assert!(!app.save.config.controller_speaker);
+        assert!(!app.audio.controller_speaker_enabled);
+        assert!(app.audio.take_controller_sfx().is_empty());
+        app.play_random_bonus_sfx();
+        app.handle_sim_events(
+            vec![
+                crate::game::SimEvent::PlaySfx("AlarmBeepSound"),
+                crate::game::SimEvent::PlaySfx("BlubThreeSound"),
+                crate::game::SimEvent::PlaySfx("SwishSound"),
+            ],
+            layout,
+        );
+        assert!(app.audio.take_controller_sfx().is_empty());
+        assert_eq!(app.audio.take_sfx_log().len(), 4);
+
+        // Toggling back ON with controller_speaker_active == false (Bluetooth / unplugged)
+        // keeps falling back purely to main PC speakers.
+        app.trigger_action(UiAction::ToggleControllerSpeaker);
+        let _ = app.audio.take_controller_sfx();
+        app.audio.controller_speaker_active = false;
+        app.play_random_bonus_sfx();
+        app.handle_sim_events(vec![crate::game::SimEvent::PlaySfx("SwishSound")], layout);
+        assert!(app.audio.take_controller_sfx().is_empty());
+        assert_eq!(app.audio.take_sfx_log().len(), 2);
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

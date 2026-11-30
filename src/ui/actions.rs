@@ -23,6 +23,7 @@ impl GameApp {
                 | UiAction::ToggleLevelOnlyCheckbox
                 | UiAction::ToggleColorBlind
                 | UiAction::ToggleRumble
+                | UiAction::ToggleControllerSpeaker
                 | UiAction::ToggleWindowed
                 | UiAction::ToggleHdr
                 | UiAction::SetHdrPaperWhite(_)
@@ -397,6 +398,15 @@ impl GameApp {
                     self.feedback.on_rumble_test();
                 } else {
                     self.feedback.stop_rumble();
+                }
+            }
+            UiAction::ToggleControllerSpeaker => {
+                self.save.config.controller_speaker = !self.save.config.controller_speaker;
+                self.audio.controller_speaker_enabled = self.save.config.controller_speaker;
+                if self.save.config.controller_speaker {
+                    self.audio.play_controller_speaker_test("BonusOneSound");
+                } else {
+                    let _ = self.audio.take_controller_sfx();
                 }
             }
             UiAction::ToggleWindowed => {

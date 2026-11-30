@@ -351,6 +351,8 @@ impl ApplicationHandler for Runner {
                 } else {
                     let fb = app.feedback_output();
                     if let Some(gp) = &mut self.gamepad {
+                        gp.set_speaker_enabled(app.save.config.controller_speaker);
+                        app.audio.controller_speaker_active = gp.has_dualsense_speaker();
                         gp.reset_input();
                         gp.stop_all_rumble();
                         gp.apply_feedback(0.05, fb);
@@ -463,18 +465,28 @@ impl ApplicationHandler for Runner {
                 let now = Instant::now();
                 let dt = now.duration_since(self.last_frame).as_secs_f32();
                 self.last_frame = now;
-                let gp_events = self
-                    .gamepad
-                    .as_mut()
-                    .map(|gp| gp.poll_input(dt, self.window_focused))
-                    .unwrap_or_default();
+                let gp_events = if let Some(gp) = &mut self.gamepad {
+                    let evs = gp.poll_input(dt, self.window_focused);
+                    gp.set_speaker_enabled(app.save.config.controller_speaker);
+                    app.audio.controller_speaker_active = gp.has_dualsense_speaker();
+                    evs
+                } else {
+                    app.audio.controller_speaker_active = false;
+                    Vec::new()
+                };
                 for ev in gp_events {
                     app.on_gamepad_event(ev);
                 }
                 app.update(dt);
                 let fb = app.feedback_output();
                 if let Some(gp) = &mut self.gamepad {
+                    gp.set_speaker_enabled(app.save.config.controller_speaker);
+                    app.audio.controller_speaker_active = gp.has_dualsense_speaker();
                     gp.apply_feedback(dt, fb);
+                    let ctrl_sfx = app.audio.take_controller_sfx();
+                    gp.play_controller_sfx(&app.assets.sounds, &ctrl_sfx);
+                } else {
+                    let _ = app.audio.take_controller_sfx();
                 }
                 let sync_req = app.sync_fullscreen_req;
                 let sync_hdr = app.sync_hdr_req;

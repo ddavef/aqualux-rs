@@ -390,7 +390,13 @@ impl GameApp {
     pub(crate) fn handle_sim_events(&mut self, events: Vec<SimEvent>, layout: BoardLayout) {
         for ev in events {
             match ev {
-                SimEvent::PlaySfx(name) => self.audio.play_sfx(name),
+                SimEvent::PlaySfx(name) => {
+                    if matches!(name, "AlarmBeepSound" | "BlubThreeSound" | "SwishSound") {
+                        self.audio.play_controller_sfx_vol(name, 1.0);
+                    } else {
+                        self.audio.play_sfx(name);
+                    }
+                }
                 SimEvent::PlaySfxDelayed(name, delay) => {
                     self.audio.play_sfx_delayed(name, delay, 1.0);
                 }

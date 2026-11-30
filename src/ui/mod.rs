@@ -231,11 +231,12 @@ impl GameApp {
         let hdr_manual_calibration = hdr_caps.needs_manual_calibration;
         let custom_packs = CustomPackStore::load(custom_levels_dir);
         let renderer = Renderer::new(gpu, &assets)?;
-        let audio = AudioEngine::new(
+        let mut audio = AudioEngine::new(
             assets.sounds.clone(),
             save.config.music_volume,
             save.config.sfx_volume,
         );
+        audio.controller_speaker_enabled = save.config.controller_speaker;
         let init_score = save.active_profile().map(|p| p.total_score()).unwrap_or(0);
         let init_endless = save
             .active_profile()

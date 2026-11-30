@@ -297,6 +297,7 @@ pub struct AppConfig {
     pub hdr_peak_nits: f32,
     pub target_fps: u32,
     pub rumble: bool,
+    pub controller_speaker: bool,
 }
 
 impl Default for AppConfig {
@@ -311,6 +312,7 @@ impl Default for AppConfig {
             hdr_peak_nits: HDR_PEAK_DEFAULT,
             target_fps: 120,
             rumble: true,
+            controller_speaker: true,
         }
     }
 }

@@ -209,6 +209,7 @@ pub enum UiAction {
     SetSfxVol(f32),
     ToggleColorBlind,
     ToggleRumble,
+    ToggleControllerSpeaker,
     ToggleWindowed,
     ToggleHdr,
     SetHdrPaperWhite(f32),

@@ -600,7 +600,14 @@ impl GameApp {
                             hover_sfx: None,
                         },
                     ];
-                    for id in ["opt_diff", "opt_cb", "opt_rumble", "opt_win", "opt_hdr"] {
+                    for id in [
+                        "opt_diff",
+                        "opt_cb",
+                        "opt_rumble",
+                        "opt_speaker",
+                        "opt_win",
+                        "opt_hdr",
+                    ] {
                         if let Some(b) = btns.iter().find(|b| b.id == id) {
                             items.push(button_to_nav(b.clone()));
                         }
