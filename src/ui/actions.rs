@@ -313,9 +313,20 @@ impl GameApp {
                 }
             }
             UiAction::FastForward => {
+                let can_kick = self
+                    .campaign_sim
+                    .as_ref()
+                    .is_some_and(|s| s.is_started && !s.finished && !s.is_paused);
+                let initial = !self
+                    .campaign_sim
+                    .as_ref()
+                    .is_some_and(|s| s.fast_forward_triggered);
                 self.gamepad_trigger_ff_held = false;
                 self.hud_anim.hide_action_buttons();
                 self.dispatch_campaign_sim(|s| s.fast_forward());
+                if can_kick {
+                    self.feedback.on_valve_release(initial);
+                }
             }
             UiAction::NextTutorial => {
                 self.dispatch_campaign_sim(|s| s.next_tutorial());

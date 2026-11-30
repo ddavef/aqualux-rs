@@ -470,10 +470,13 @@ impl ApplicationHandler for Runner {
                     gp.set_speaker_enabled(app.save.config.controller_speaker);
                     app.audio.controller_speaker_active = gp.has_dualsense_speaker();
                     app.sync_gamepad_caps(gp.has_connected_pad(), gp.has_triggers());
+                    let (lt, rt) = gp.trigger_depths();
+                    app.set_gamepad_trigger_depths(lt, rt);
                     evs
                 } else {
                     app.audio.controller_speaker_active = false;
                     app.sync_gamepad_caps(false, false);
+                    app.set_gamepad_trigger_depths(0.0, 0.0);
                     Vec::new()
                 };
                 for ev in gp_events {

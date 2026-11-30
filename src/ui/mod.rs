@@ -191,6 +191,7 @@ pub struct GameApp {
     pub(crate) gamepad_hold_swap: Option<(usize, usize)>,
     pub(crate) gamepad_has_triggers: bool,
     pub(crate) gamepad_trigger_ff_held: bool,
+    pub(crate) gamepad_trigger_depths: (f32, f32),
     pub(crate) ui_focus: Option<UiFocusState>,
     pub(crate) last_floating_focus: Option<(Screen, &'static str, crate::render::Rect)>,
     pub(crate) editor_gamepad_zone: EditorGamepadZone,
@@ -314,6 +315,7 @@ impl GameApp {
             gamepad_hold_swap: None,
             gamepad_has_triggers: false,
             gamepad_trigger_ff_held: false,
+            gamepad_trigger_depths: (0.0, 0.0),
             ui_focus: None,
             last_floating_focus: None,
             editor_gamepad_zone: EditorGamepadZone::Canvas,
@@ -358,6 +360,7 @@ impl GameApp {
             self.gamepad_editor_painting = false;
             self.editor_mouse_up();
             self.release_gamepad_trigger_ff();
+            self.gamepad_trigger_depths = (0.0, 0.0);
             self.feedback.on_focus_lost();
         }
     }
@@ -366,7 +369,12 @@ impl GameApp {
         self.gamepad_has_triggers = has_triggers;
         if !connected {
             self.release_gamepad_trigger_ff();
+            self.gamepad_trigger_depths = (0.0, 0.0);
         }
+    }
+
+    pub fn set_gamepad_trigger_depths(&mut self, left: f32, right: f32) {
+        self.gamepad_trigger_depths = (left.clamp(0.0, 1.0), right.clamp(0.0, 1.0));
     }
 
     pub(crate) fn release_gamepad_trigger_ff(&mut self) {
@@ -570,6 +578,7 @@ impl GameApp {
                 fast_forward_available,
                 fast_forward_active,
                 fast_forward_triggered,
+                right_trigger_depth: self.gamepad_trigger_depths.1,
                 editor_canvas_active,
                 has_active_leaks: !self.leaks.is_empty(),
                 summary_trophy,

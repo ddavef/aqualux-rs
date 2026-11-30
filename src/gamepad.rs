@@ -21,8 +21,9 @@ use sdl3_sys::gamepad::{
     SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_NORTH,
     SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_START,
     SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_TYPE_PS5, SDL_Gamepad, SDL_GamepadHasAxis,
-    SDL_GetGamepadAxis, SDL_GetGamepadButton, SDL_GetGamepads, SDL_GetRealGamepadType,
-    SDL_OpenGamepad, SDL_RumbleGamepad, SDL_SendGamepadEffect, SDL_SetGamepadLED,
+    SDL_GetGamepadAxis, SDL_GetGamepadButton, SDL_GetGamepadProperties, SDL_GetGamepads,
+    SDL_GetRealGamepadType, SDL_OpenGamepad, SDL_PROP_GAMEPAD_CAP_TRIGGER_RUMBLE_BOOLEAN,
+    SDL_RumbleGamepad, SDL_RumbleGamepadTriggers, SDL_SendGamepadEffect, SDL_SetGamepadLED,
 };
 use sdl3_sys::hints::{
     SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, SDL_HINT_JOYSTICK_ENHANCED_REPORTS,
@@ -30,6 +31,7 @@ use sdl3_sys::hints::{
 };
 use sdl3_sys::init::{SDL_INIT_AUDIO, SDL_INIT_GAMEPAD, SDL_InitSubSystem, SDL_QuitSubSystem};
 use sdl3_sys::joystick::SDL_JoystickID;
+use sdl3_sys::properties::SDL_GetBooleanProperty;
 use sdl3_sys::stdinc::SDL_free;
 use std::collections::HashMap;
 use std::ffi::CStr;
@@ -475,6 +477,8 @@ pub struct FeedbackOutput {
     pub led_rgb: (u8, u8, u8),
     pub rumble_low: u16,
     pub rumble_high: u16,
+    pub trigger_rumble_left: u16,
+    pub trigger_rumble_right: u16,
     pub left_trigger: TriggerEffect,
     pub right_trigger: TriggerEffect,
     pub player_leds: u8,
@@ -490,6 +494,8 @@ impl Default for FeedbackOutput {
             ),
             rumble_low: 0,
             rumble_high: 0,
+            trigger_rumble_left: 0,
+            trigger_rumble_right: 0,
             left_trigger: TriggerEffect::Off,
             right_trigger: TriggerEffect::Off,
             player_leds: PLAYER_LED_CENTER,
@@ -511,6 +517,7 @@ pub struct FeedbackContext {
     pub fast_forward_available: bool,
     pub fast_forward_active: bool,
     pub fast_forward_triggered: bool,
+    pub right_trigger_depth: f32,
     pub editor_canvas_active: bool,
     pub has_active_leaks: bool,
     pub summary_trophy: Option<Trophy>,
@@ -521,6 +528,13 @@ pub struct FeedbackContext {
 struct RumblePulse {
     low: f32,
     high: f32,
+    remaining: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TriggerRumblePulse {
+    left: f32,
+    right: f32,
     remaining: f32,
 }
 
@@ -535,6 +549,7 @@ pub struct GamepadFeedback {
     alarm_flash: f32,
     focus_dimmed: bool,
     pulse: Option<RumblePulse>,
+    trigger_pulse: Option<TriggerRumblePulse>,
     last_output: FeedbackOutput,
 }
 
@@ -556,6 +571,7 @@ impl GamepadFeedback {
             alarm_flash: 0.0,
             focus_dimmed: false,
             pulse: None,
+            trigger_pulse: None,
             last_output: FeedbackOutput::default(),
         }
     }
@@ -584,7 +600,26 @@ impl GamepadFeedback {
 
     pub fn on_alarm_pulse(&mut self) {
         self.trigger_pulse(0.14, 0.24, 0.045);
+        self.trigger_impulse(0.0, 0.24, 0.045);
         self.alarm_flash = 0.25;
+    }
+
+    /// Triggers a tactile impulse-trigger kick when the water valve is opened or re-engaged.
+    pub fn on_valve_release(&mut self, initial: bool) {
+        if initial {
+            self.trigger_impulse(0.0, 0.62, 0.075);
+        } else {
+            self.trigger_impulse(0.0, 0.42, 0.050);
+        }
+    }
+
+    /// Triggers a crisp left or right impulse-trigger tap when rotating the editor brush.
+    pub fn on_editor_trigger_rotate(&mut self, right: bool) {
+        if right {
+            self.trigger_impulse(0.0, 0.36, 0.045);
+        } else {
+            self.trigger_impulse(0.36, 0.0, 0.045);
+        }
     }
 
     pub fn on_leak_erupt(&mut self) {
@@ -602,16 +637,22 @@ impl GamepadFeedback {
 
     pub fn stop_rumble(&mut self) {
         self.pulse = None;
+        self.trigger_pulse = None;
         self.leak_active = false;
         self.leak_elapsed = 0.0;
         self.last_output.rumble_low = 0;
         self.last_output.rumble_high = 0;
+        self.last_output.trigger_rumble_left = 0;
+        self.last_output.trigger_rumble_right = 0;
     }
 
     pub fn on_focus_lost(&mut self) {
         self.pulse = None;
+        self.trigger_pulse = None;
         self.last_output.rumble_low = 0;
         self.last_output.rumble_high = 0;
+        self.last_output.trigger_rumble_left = 0;
+        self.last_output.trigger_rumble_right = 0;
         self.last_output.left_trigger = TriggerEffect::Off;
         self.last_output.right_trigger = TriggerEffect::Off;
         self.last_output.player_leds = PLAYER_LED_OFF;
@@ -636,6 +677,10 @@ impl GamepadFeedback {
             p.remaining -= dt;
             self.pulse = (p.remaining > 0.0).then_some(p);
         }
+        if let Some(mut tp) = self.trigger_pulse {
+            tp.remaining -= dt;
+            self.trigger_pulse = (tp.remaining > 0.0).then_some(tp);
+        }
 
         if !ctx.has_active_leaks || ctx.screen != Screen::Playing {
             self.leak_active = false;
@@ -654,12 +699,15 @@ impl GamepadFeedback {
         }
 
         let (rumble_low, rumble_high) = self.compute_rumble(dt, &ctx);
+        let (trigger_rumble_left, trigger_rumble_right) = self.compute_trigger_rumble(&ctx);
         let (left_trigger, right_trigger) = self.compute_triggers(&ctx);
         let player_leds = self.compute_player_leds(&ctx);
         let out = FeedbackOutput {
             led_rgb: to_u8_rgb(self.led_rgb),
             rumble_low,
             rumble_high,
+            trigger_rumble_left,
+            trigger_rumble_right,
             left_trigger,
             right_trigger,
             player_leds,
@@ -790,6 +838,76 @@ impl GamepadFeedback {
                 remaining: dur,
             });
         }
+    }
+
+    fn trigger_impulse(&mut self, left: f32, right: f32, dur: f32) {
+        let next = match self.trigger_pulse {
+            None => TriggerRumblePulse {
+                left,
+                right,
+                remaining: dur,
+            },
+            Some(cur) => TriggerRumblePulse {
+                left: cur.left.max(left),
+                right: cur.right.max(right),
+                remaining: cur.remaining.max(dur),
+            },
+        };
+        self.trigger_pulse = Some(next);
+    }
+
+    fn compute_trigger_rumble(&mut self, ctx: &FeedbackContext) -> (u16, u16) {
+        if !ctx.rumble_enabled
+            || !ctx.window_focused
+            || ctx.modal_open
+            || ctx.screen == Screen::Paused
+        {
+            self.trigger_pulse = None;
+            return (0, 0);
+        }
+
+        let mut cont_l = 0.0_f32;
+        let mut cont_r = 0.0_f32;
+        if ctx.screen == Screen::Playing {
+            if ctx.fast_forward_active {
+                if ctx.has_active_leaks {
+                    let wave = (self.time * 18.0).sin() * 0.5 + 0.5;
+                    cont_l = 0.18 + 0.12 * (1.0 - wave);
+                    cont_r = 0.44 + 0.24 * wave;
+                } else {
+                    cont_r = (0.26 + 0.04 * (self.time * 20.0).sin()).clamp(0.0, 1.0);
+                }
+            } else {
+                if ctx.fast_forward_available && ctx.right_trigger_depth >= 0.08 {
+                    let pull =
+                        ((ctx.right_trigger_depth - 0.08) / (TRIGGER_PRESS - 0.08)).clamp(0.0, 1.0);
+                    cont_r = if ctx.fast_forward_triggered {
+                        0.12 + 0.12 * pull
+                    } else if ctx.path_complete {
+                        0.14 + 0.18 * pull
+                    } else {
+                        let pulse_mod = 0.75 + 0.25 * (self.time * 28.0).sin();
+                        (0.16 + 0.32 * pull) * pulse_mod
+                    };
+                }
+                if self.leak_active && ctx.has_active_leaks && self.leak_elapsed <= 2.5 {
+                    let decay = (1.0 - self.leak_elapsed / 2.5).clamp(0.0, 1.0);
+                    cont_l = cont_l.max(0.20 * decay);
+                    cont_r = cont_r.max(0.34 * decay);
+                }
+            }
+        }
+
+        let (pulse_l, pulse_r) = self
+            .trigger_pulse
+            .map(|tp| (tp.left, tp.right))
+            .unwrap_or((0.0, 0.0));
+        let left = cont_l.max(pulse_l).clamp(0.0, 1.0);
+        let right = cont_r.max(pulse_r).clamp(0.0, 1.0);
+        (
+            (left * u16::MAX as f32).round() as u16,
+            (right * u16::MAX as f32).round() as u16,
+        )
     }
 
     fn compute_target_led(&self, ctx: &FeedbackContext) -> (f32, f32, f32) {
@@ -923,11 +1041,41 @@ struct PadOutputTracker {
     led_elapsed: f32,
     last_rumble: (u16, u16),
     rumble_elapsed: f32,
+    last_trigger_rumble: (u16, u16),
+    trigger_rumble_elapsed: f32,
     last_left_trigger: Option<TriggerEffect>,
     last_right_trigger: Option<TriggerEffect>,
     last_player_leds: Option<u8>,
     player_led_elapsed: f32,
     last_speaker_routed: Option<bool>,
+}
+
+fn next_motor_rumble_update(
+    last: &mut (u16, u16),
+    elapsed: &mut f32,
+    dt: f32,
+    low: u16,
+    high: u16,
+) -> Option<(u16, u16, u32)> {
+    if low == 0 && high == 0 {
+        if *last != (0, 0) {
+            *last = (0, 0);
+            *elapsed = 0.0;
+            return Some((0, 0, 0));
+        }
+        return None;
+    }
+    *elapsed += dt.max(0.0);
+    if *last == (0, 0)
+        || low.abs_diff(last.0) >= RUMBLE_CHANGE_THRESHOLD
+        || high.abs_diff(last.1) >= RUMBLE_CHANGE_THRESHOLD
+        || *elapsed >= RUMBLE_REFRESH_INTERVAL_SECS
+    {
+        *last = (low, high);
+        *elapsed = 0.0;
+        return Some((low, high, RUMBLE_SAFETY_TIMEOUT_MS));
+    }
+    None
 }
 
 impl PadOutputTracker {
@@ -947,25 +1095,28 @@ impl PadOutputTracker {
     }
 
     fn next_rumble_update(&mut self, dt: f32, low: u16, high: u16) -> Option<(u16, u16, u32)> {
-        if low == 0 && high == 0 {
-            if self.last_rumble != (0, 0) {
-                self.last_rumble = (0, 0);
-                self.rumble_elapsed = 0.0;
-                return Some((0, 0, 0));
-            }
-            return None;
-        }
-        self.rumble_elapsed += dt.max(0.0);
-        if self.last_rumble == (0, 0)
-            || low.abs_diff(self.last_rumble.0) >= RUMBLE_CHANGE_THRESHOLD
-            || high.abs_diff(self.last_rumble.1) >= RUMBLE_CHANGE_THRESHOLD
-            || self.rumble_elapsed >= RUMBLE_REFRESH_INTERVAL_SECS
-        {
-            self.last_rumble = (low, high);
-            self.rumble_elapsed = 0.0;
-            return Some((low, high, RUMBLE_SAFETY_TIMEOUT_MS));
-        }
-        None
+        next_motor_rumble_update(
+            &mut self.last_rumble,
+            &mut self.rumble_elapsed,
+            dt,
+            low,
+            high,
+        )
+    }
+
+    fn next_trigger_rumble_update(
+        &mut self,
+        dt: f32,
+        left: u16,
+        right: u16,
+    ) -> Option<(u16, u16, u32)> {
+        next_motor_rumble_update(
+            &mut self.last_trigger_rumble,
+            &mut self.trigger_rumble_elapsed,
+            dt,
+            left,
+            right,
+        )
     }
 
     fn next_ds5_effect_update(
@@ -1024,6 +1175,8 @@ impl PadOutputTracker {
     fn reset_rumble(&mut self) {
         self.last_rumble = (0, 0);
         self.rumble_elapsed = 0.0;
+        self.last_trigger_rumble = (0, 0);
+        self.trigger_rumble_elapsed = 0.0;
     }
 }
 
@@ -1152,12 +1305,14 @@ struct ConnectedPad {
     raw: *mut SDL_Gamepad,
     is_dualsense: bool,
     has_triggers: bool,
+    has_trigger_rumble: bool,
     tracker: PadOutputTracker,
 }
 
 pub struct SdlGamepadHost {
     pads: Vec<ConnectedPad>,
     input: GamepadInputTracker,
+    last_trigger_depths: (f32, f32),
     audio_inited: bool,
     speaker_enabled: bool,
     speaker: Option<DualSenseAudioOut>,
@@ -1180,6 +1335,7 @@ impl SdlGamepadHost {
         let mut host = Self {
             pads: Vec::new(),
             input: GamepadInputTracker::default(),
+            last_trigger_depths: (0.0, 0.0),
             audio_inited,
             speaker_enabled: true,
             speaker: None,
@@ -1192,12 +1348,18 @@ impl SdlGamepadHost {
 
     pub fn reset_input(&mut self) {
         self.input.reset();
+        self.last_trigger_depths = (0.0, 0.0);
+    }
+
+    pub fn trigger_depths(&self) -> (f32, f32) {
+        self.last_trigger_depths
     }
 
     pub fn poll_input(&mut self, dt: f32, focused: bool) -> Vec<GamepadEvent> {
         self.poll_events();
         if !focused || self.pads.is_empty() {
             self.input.reset();
+            self.last_trigger_depths = (0.0, 0.0);
             return Vec::new();
         }
         let mut snap = GamepadRawSnapshot::default();
@@ -1240,6 +1402,7 @@ impl SdlGamepadHost {
                 snap.right_trigger = snap.right_trigger.max(rt);
             }
         }
+        self.last_trigger_depths = (snap.left_trigger, snap.right_trigger);
         self.input.update(dt, snap)
     }
 
@@ -1397,6 +1560,19 @@ impl SdlGamepadHost {
                     SDL_RumbleGamepad(pad.raw, lo, hi, ms);
                 }
             }
+            if pad.has_trigger_rumble
+                && !pad.is_dualsense
+                && let Some((lt, rt, ms)) = pad.tracker.next_trigger_rumble_update(
+                    dt,
+                    out.trigger_rumble_left,
+                    out.trigger_rumble_right,
+                )
+            {
+                // SAFETY: `pad.raw` is a valid opened `SDL_Gamepad` handle with trigger rumble support.
+                unsafe {
+                    SDL_RumbleGamepadTriggers(pad.raw, lt, rt, ms);
+                }
+            }
             if pad.is_dualsense
                 && let Some(state) = pad.tracker.next_ds5_effect_update(
                     dt,
@@ -1416,6 +1592,9 @@ impl SdlGamepadHost {
             // SAFETY: `pad.raw` is a valid opened `SDL_Gamepad` handle owned by `self.pads`.
             unsafe {
                 SDL_RumbleGamepad(pad.raw, 0, 0, 0);
+                if pad.has_trigger_rumble && !pad.is_dualsense {
+                    SDL_RumbleGamepadTriggers(pad.raw, 0, 0, 0);
+                }
             }
             pad.tracker.reset_rumble();
         }
@@ -1454,11 +1633,18 @@ impl SdlGamepadHost {
         let is_dualsense = unsafe { SDL_GetRealGamepadType(raw) == SDL_GAMEPAD_TYPE_PS5 };
         // SAFETY: `raw` is a valid non-null `SDL_Gamepad` handle opened above.
         let has_triggers = unsafe { SDL_GamepadHasAxis(raw, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) };
+        // SAFETY: `raw` is a valid opened `SDL_Gamepad` handle; property query safely returns 0/false on absence.
+        let props = unsafe { SDL_GetGamepadProperties(raw) };
+        let has_trigger_rumble = props.0 != 0
+            && unsafe {
+                SDL_GetBooleanProperty(props, SDL_PROP_GAMEPAD_CAP_TRIGGER_RUMBLE_BOOLEAN, false)
+            };
         self.pads.push(ConnectedPad {
             id,
             raw,
             is_dualsense,
             has_triggers,
+            has_trigger_rumble,
             tracker: PadOutputTracker::default(),
         });
     }
@@ -1535,6 +1721,7 @@ mod tests {
             fast_forward_available: false,
             fast_forward_active: false,
             fast_forward_triggered: false,
+            right_trigger_depth: 0.0,
             editor_canvas_active: false,
             has_active_leaks: false,
             summary_trophy: None,
@@ -3341,6 +3528,305 @@ mod tests {
             assert!(!app.gamepad_trigger_ff_held);
             assert!(!app.campaign_sim.as_ref().unwrap().is_accelerated);
         }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn xbox_trigger_rumble_water_release_ramp_flow_leaks_and_cutoffs() {
+        let mut fb = GamepadFeedback::new();
+
+        // Rest -> silent.
+        let rest = fb.update(0.02, base_ctx(Screen::Playing));
+        assert_eq!(
+            (rest.trigger_rumble_left, rest.trigger_rumble_right),
+            (0, 0)
+        );
+
+        // Pre-release squeeze ramp (below 0.08 deadzone is silent; rises monotonically to TRIGGER_PRESS).
+        let mut ctx = base_ctx(Screen::Playing);
+        ctx.fast_forward_available = true;
+        ctx.right_trigger_depth = 0.05;
+        assert_eq!(fb.update(0.02, ctx).trigger_rumble_right, 0);
+
+        ctx.path_complete = true;
+        ctx.right_trigger_depth = 0.20;
+        let ready_low = fb.update(0.02, ctx).trigger_rumble_right;
+        ctx.right_trigger_depth = 0.45;
+        let ready_hi = fb.update(0.02, ctx).trigger_rumble_right;
+        assert!(ready_low > 0 && ready_hi > ready_low);
+
+        // Released mid-flow whisper is gentler than initial path_complete tension.
+        ctx.fast_forward_triggered = true;
+        let resurge_hi = fb.update(0.02, ctx).trigger_rumble_right;
+        assert!(resurge_hi > 0 && resurge_hi < ready_hi);
+
+        // Warning guard before path_complete is stronger than ready ramp at full squeeze.
+        ctx.fast_forward_triggered = false;
+        ctx.path_complete = false;
+        let mut guard_peak = 0u16;
+        for _ in 0..8 {
+            guard_peak = guard_peak.max(fb.update(0.02, ctx).trigger_rumble_right);
+        }
+        assert!(guard_peak > ready_hi);
+
+        // Initial vs re-surge valve release pulse decay cleanly while right-isolated.
+        fb = GamepadFeedback::new();
+        fb.on_valve_release(true);
+        let init_kick = fb.update(0.01, base_ctx(Screen::Playing));
+        assert_eq!(init_kick.trigger_rumble_left, 0);
+        assert!(init_kick.trigger_rumble_right > (u16::MAX / 2));
+        for _ in 0..5 {
+            fb.update(0.02, base_ctx(Screen::Playing));
+        }
+        assert_eq!(
+            fb.update(0.02, base_ctx(Screen::Playing))
+                .trigger_rumble_right,
+            0
+        );
+
+        fb.on_valve_release(false);
+        let resurge_kick = fb.update(0.01, base_ctx(Screen::Playing));
+        assert!(resurge_kick.trigger_rumble_right > 0);
+        assert!(resurge_kick.trigger_rumble_right < init_kick.trigger_rumble_right);
+
+        // Sustained rushing flow when fast-forwarding -> moderate RT buzz, LT silent.
+        let mut ff_ctx = base_ctx(Screen::Playing);
+        ff_ctx.fast_forward_active = true;
+        let rush = fb.update(0.02, ff_ctx);
+        assert_eq!(rush.trigger_rumble_left, 0);
+        assert!(rush.trigger_rumble_right > 10_000);
+
+        // Leak while fast-forwarding -> choppy double-trigger surge above clean flow.
+        ff_ctx.has_active_leaks = true;
+        let leak_ff = fb.update(0.02, ff_ctx);
+        assert!(leak_ff.trigger_rumble_left > 0);
+        assert!(leak_ff.trigger_rumble_right > rush.trigger_rumble_right);
+
+        // Non-FF active leak feedback decays over time.
+        let mut leak_ctx = base_ctx(Screen::Playing);
+        leak_ctx.has_active_leaks = true;
+        fb.on_leak_erupt();
+        let leak_norm_0 = fb.update(0.02, leak_ctx);
+        assert!(leak_norm_0.trigger_rumble_left > 0 && leak_norm_0.trigger_rumble_right > 0);
+        let leak_norm_later = step_feedback(&mut fb, leak_ctx, 50, 0.05);
+        assert_eq!(
+            (
+                leak_norm_later.trigger_rumble_left,
+                leak_norm_later.trigger_rumble_right
+            ),
+            (0, 0)
+        );
+
+        // Editor trigger taps isolate Left vs Right trigger; Alarm pulses right trigger.
+        fb = GamepadFeedback::new();
+        fb.on_editor_trigger_rotate(false);
+        let ed_lt = fb.update(0.01, base_ctx(Screen::Editor));
+        assert!(ed_lt.trigger_rumble_left > 0 && ed_lt.trigger_rumble_right == 0);
+        let _ = step_feedback(&mut fb, base_ctx(Screen::Editor), 3, 0.02);
+        fb.on_editor_trigger_rotate(true);
+        let ed_rt = fb.update(0.01, base_ctx(Screen::Editor));
+        assert!(ed_rt.trigger_rumble_left == 0 && ed_rt.trigger_rumble_right > 0);
+
+        fb = GamepadFeedback::new();
+        fb.on_alarm_pulse();
+        let alarm = fb.update(0.01, base_ctx(Screen::Playing));
+        assert_eq!(alarm.trigger_rumble_left, 0);
+        assert!(alarm.trigger_rumble_right > 0);
+
+        // Safety cutoffs clear both continuous rumble and queued trigger impulses.
+        for cutoff in [
+            FeedbackContext {
+                rumble_enabled: false,
+                ..ff_ctx
+            },
+            FeedbackContext {
+                window_focused: false,
+                ..ff_ctx
+            },
+            FeedbackContext {
+                modal_open: true,
+                ..ff_ctx
+            },
+            FeedbackContext {
+                screen: Screen::Paused,
+                ..ff_ctx
+            },
+        ] {
+            fb.on_valve_release(true);
+            let cleared = fb.update(0.01, cutoff);
+            assert_eq!(
+                (cleared.trigger_rumble_left, cleared.trigger_rumble_right),
+                (0, 0)
+            );
+        }
+
+        fb.on_valve_release(true);
+        fb.stop_rumble();
+        assert_eq!(
+            (
+                fb.current_output().trigger_rumble_left,
+                fb.current_output().trigger_rumble_right
+            ),
+            (0, 0)
+        );
+        fb.on_valve_release(true);
+        fb.on_focus_lost();
+        assert_eq!(
+            (
+                fb.current_output().trigger_rumble_left,
+                fb.current_output().trigger_rumble_right
+            ),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn pad_output_tracker_throttles_and_stops_xbox_trigger_rumble() {
+        let mut tracker = PadOutputTracker::default();
+
+        // Idle zero stays silent without USB/HID traffic.
+        assert!(tracker.next_trigger_rumble_update(0.016, 0, 0).is_none());
+
+        // First non-zero sends immediately with RUMBLE_SAFETY_TIMEOUT_MS.
+        assert_eq!(
+            tracker.next_trigger_rumble_update(0.016, 0, 18_000),
+            Some((0, 18_000, RUMBLE_SAFETY_TIMEOUT_MS))
+        );
+
+        // Minor variation below threshold within refresh interval is suppressed.
+        assert!(
+            tracker
+                .next_trigger_rumble_update(0.016, 0, 18_500)
+                .is_none()
+        );
+
+        // Large jump triggers immediate update.
+        assert_eq!(
+            tracker.next_trigger_rumble_update(0.016, 0, 25_000),
+            Some((0, 25_000, RUMBLE_SAFETY_TIMEOUT_MS))
+        );
+
+        // Keepalive refresh fires after RUMBLE_REFRESH_INTERVAL_SECS even if unchanged.
+        assert!(
+            tracker
+                .next_trigger_rumble_update(0.02, 0, 25_000)
+                .is_none()
+        );
+        assert_eq!(
+            tracker.next_trigger_rumble_update(0.025, 0, 25_000),
+            Some((0, 25_000, RUMBLE_SAFETY_TIMEOUT_MS))
+        );
+
+        // Dropping to zero sends a single stop packet, then stays silent.
+        assert_eq!(
+            tracker.next_trigger_rumble_update(0.016, 0, 0),
+            Some((0, 0, 0))
+        );
+        assert!(tracker.next_trigger_rumble_update(0.016, 0, 0).is_none());
+
+        // Resetting rumble allows immediate fresh start cleanly.
+        assert_eq!(
+            tracker.next_trigger_rumble_update(0.016, 10_000, 0),
+            Some((10_000, 0, RUMBLE_SAFETY_TIMEOUT_MS))
+        );
+        tracker.reset_rumble();
+        assert!(tracker.next_trigger_rumble_update(0.016, 0, 0).is_none());
+    }
+
+    #[test]
+    fn xbox_trigger_rumble_app_integration_with_hold_fast_forward_and_editor() {
+        let Some(path) = asset_file_if_present() else {
+            return;
+        };
+        let bundle = AssetBundle::load_from_path(path).expect("real assets should load");
+        let tmp_dir = std::env::temp_dir().join("aqualux_xbox_tr_app_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut app = GameApp::new_with_custom_dir(bundle, Some(120), Some(&tmp_dir), test_gpu())
+            .expect("init app");
+
+        // Launch a campaign level cleanly into started Playing state.
+        let mut level = app.assets.campaign_levels[0].clone();
+        level.tutorials.clear();
+        let mut sim = LevelSim::new(level, Difficulty::Medium);
+        let _ = sim.start_level();
+        app.campaign_sim = Some(sim);
+        app.screen = Screen::Playing;
+        app.board_pop_elapsed = None;
+        app.sync_gamepad_caps(true, true);
+
+        // Pre-release analog squeeze builds right-trigger feedback.
+        app.set_gamepad_trigger_depths(0.0, 0.35);
+        app.update(0.02);
+        let squeeze = app.feedback_output();
+        assert!(squeeze.trigger_rumble_right > 0);
+        assert_eq!(squeeze.trigger_rumble_left, 0);
+
+        // Engaging R2 fires initial valve release pulse + sustained rushing flow.
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::RightTrigger));
+        app.update(0.01);
+        let initial_kick = app.feedback_output().trigger_rumble_right;
+        assert!(initial_kick > (u16::MAX / 2));
+
+        // Release R2 -> drops to idle zero when depth returns to 0.
+        app.on_gamepad_event(GamepadEvent::ButtonUp(GamepadButton::RightTrigger));
+        app.set_gamepad_trigger_depths(0.0, 0.0);
+        for _ in 0..5 {
+            app.update(0.02);
+        }
+        assert_eq!(app.feedback_output().trigger_rumble_right, 0);
+
+        // Re-hold R2 -> fires lighter mid-flow re-surge kick.
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::RightTrigger));
+        app.update(0.01);
+        let resurge_kick = app.feedback_output().trigger_rumble_right;
+        assert!(resurge_kick > 0 && resurge_kick < initial_kick);
+
+        // Focus loss immediately zeroes trigger rumble and depth.
+        app.set_window_focused(false);
+        assert_eq!(app.gamepad_trigger_depths, (0.0, 0.0));
+        assert_eq!(app.feedback_output().trigger_rumble_right, 0);
+
+        // Editor L2/R2 rotation pulses corresponding LT/RT impulse motors.
+        app.set_window_focused(true);
+        app.custom_packs.packs = vec![crate::custom::LoadedPack {
+            id: "xbox_ed_pack".to_string(),
+            path: std::path::PathBuf::new(),
+            source: crate::custom::PackSource::UserDir,
+            writable: true,
+            pack: crate::game::level_io::CustomPackFile {
+                meta: crate::game::level_io::CustomPackMeta {
+                    name: "Xbox Test".to_string(),
+                    author: "Tester".to_string(),
+                    description: String::new(),
+                },
+                levels: vec![crate::game::level_io::default_starter_level(1)],
+            },
+        }];
+        app.custom_hub.selected_pack = 0;
+        app.custom_hub.selected_level = 0;
+        app.open_editor_for_selected_level();
+        app.editor_gamepad_zone = crate::ui::EditorGamepadZone::Canvas;
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::LeftTrigger));
+        app.update(0.01);
+        assert!(app.feedback_output().trigger_rumble_left > 0);
+        for _ in 0..4 {
+            app.update(0.02);
+        }
+        app.on_gamepad_event(GamepadEvent::ButtonDown(GamepadButton::RightTrigger));
+        app.update(0.01);
+        assert!(app.feedback_output().trigger_rumble_right > 0);
+
+        // Disabling controller rumble suppresses all trigger rumble output.
+        app.save.config.rumble = false;
+        app.update(0.01);
+        assert_eq!(
+            (
+                app.feedback_output().trigger_rumble_left,
+                app.feedback_output().trigger_rumble_right
+            ),
+            (0, 0)
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

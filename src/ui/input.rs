@@ -581,6 +581,8 @@ impl GameApp {
                     };
                     ed.brush_dir = (ed.brush_dir + delta) % 4;
                     self.audio.play_sfx("ClickOneSound");
+                    self.feedback
+                        .on_editor_trigger_rotate(btn == GamepadButton::RightTrigger);
                 }
             }
             GamepadEvent::ButtonDown(GamepadButton::West) => {
@@ -729,7 +731,12 @@ impl GameApp {
                 });
                 if can_ff {
                     if self.save.config.hold_trigger_fast_forward {
+                        let initial = !self
+                            .campaign_sim
+                            .as_ref()
+                            .is_some_and(|s| s.fast_forward_triggered);
                         self.gamepad_trigger_ff_held = true;
+                        self.feedback.on_valve_release(initial);
                         self.dispatch_campaign_sim(|s| s.set_trigger_fast_forward(true));
                     } else if !self.campaign_sim.as_ref().is_some_and(|s| s.is_accelerated) {
                         self.trigger_action(UiAction::FastForward);
