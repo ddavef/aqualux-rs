@@ -90,7 +90,16 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            cmake \
+            ninja-build \
+            libasound2-dev \
+            libpulse-dev \
+            libpipewire-0.3-dev \
+            libudev-dev \
+            libusb-1.0-0-dev
+          echo "CMAKE_GENERATOR=Ninja" >> "$GITHUB_ENV"
 
       - name: Install Linux cross-compilation dependencies
         if: runner.os == 'Linux' && matrix.deb_arch
@@ -124,17 +133,30 @@ jobs:
           sudo apt-get -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=/tmp/cross-sources update
           sudo apt-get -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=/tmp/cross-sources install -y --no-install-recommends \
             pkg-config \
+            cmake \
+            ninja-build \
             "${{ matrix.gcc_pkg }}" \
             "libc6-dev-${{ matrix.deb_arch }}-cross" \
-            "libasound2-dev:${{ matrix.deb_arch }}"
+            "libasound2-dev:${{ matrix.deb_arch }}" \
+            "libpipewire-0.3-dev:${{ matrix.deb_arch }}" \
+            "libudev-dev:${{ matrix.deb_arch }}" \
+            "libusb-1.0-0-dev:${{ matrix.deb_arch }}"
 
           {
+            echo "CMAKE_GENERATOR=Ninja"
             echo "PKG_CONFIG_ALLOW_CROSS=1"
             echo "PKG_CONFIG_PATH=${{ matrix.lib_dir }}/pkgconfig"
+            echo "PKG_CONFIG_LIBDIR=${{ matrix.lib_dir }}/pkgconfig:/usr/share/pkgconfig"
+            echo "CMAKE_LIBRARY_PATH=${{ matrix.lib_dir }}"
             echo "CC_${{ matrix.cc_target }}=${{ matrix.linker }}"
             echo "CARGO_TARGET_${{ matrix.env_target }}_LINKER=${{ matrix.linker }}"
             echo "CARGO_TARGET_${{ matrix.env_target }}_RUSTFLAGS=-L ${{ matrix.lib_dir }} -C link-arg=-Wl,-rpath-link,${{ matrix.lib_dir }}"
           } >> "$GITHUB_ENV"
+
+      - name: Set up macOS deployment target
+        if: runner.os == 'macOS'
+        shell: bash
+        run: echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
 
       - name: Set up Windows MSVC environment
         if: runner.os == 'Windows'
@@ -153,7 +175,7 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked --features bundled-sdl3 --target ${{ matrix.target }}
 
       - name: Stage build artifacts (Unix)
         if: runner.os != 'Windows'

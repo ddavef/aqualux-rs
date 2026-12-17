@@ -33,10 +33,25 @@ rand = "0.10"
 bundled-sdl3 = ["sdl3-sys/build-from-source-static"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
-sdl3-sys = { version = "0.7", features = ["use-pkg-config"] }
+sdl3-sys = { version = "0.7", features = [
+    "use-pkg-config",
+    "no-default-subsystems",
+    "sdl-unix-console-build",
+    "sdl-audio",
+    "sdl-joystick",
+    "sdl-haptic",
+    "sdl-hidapi",
+] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-sdl3-sys = { version = "0.7", features = ["build-from-source-static"] }
+sdl3-sys = { version = "0.7", features = [
+    "build-from-source-static",
+    "no-default-subsystems",
+    "sdl-audio",
+    "sdl-joystick",
+    "sdl-haptic",
+    "sdl-hidapi",
+] }
 
 [profile.release]
 opt-level = 3
